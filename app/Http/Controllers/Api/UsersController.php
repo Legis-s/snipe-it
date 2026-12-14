@@ -163,21 +163,6 @@ class UsersController extends Controller
 
             ];
 
-        $filter = [];
-
-        if ($request->filled('filter')) {
-            $filter = json_decode($request->input('filter'), true);
-
-            if (is_null($filter)) {
-                $filter = [];
-            }
-
-            $filter = array_filter($filter, function ($key) use ($allowed_columns) {
-                return in_array($key, $allowed_columns);
-            }, ARRAY_FILTER_USE_KEY);
-
-        }
-
         // This invokes the Searchable model trait scopeTextSearch and will handle input by search or by advanced search filter
         if ($request->filled('filter') || $request->filled('search')) {
             $users->TextSearch($request->input('filter') ? $request->input('filter') : $request->input('search'));
@@ -503,6 +488,52 @@ class UsersController extends Controller
         return (new SelectlistTransformer)->transformSelectlist($users);
     }
 
+    public function managerSelectlist(Request $request): array
+    {
+        $authUser = auth()->user();
+
+        abort_unless(Setting::getSettings()->manager_view_enabled, 403);
+
+        $users = User::select([
+            'users.id',
+            'users.username',
+            'users.first_name',
+            'users.last_name',
+            'users.display_name',
+        ]);
+
+        if ($authUser->isSuperUser()) {
+            $users->where('users.activated', 1);
+        } else {
+            $allowedIds = $authUser->getAllSubordinates()
+                ->pluck('id')
+                ->push($authUser->id);
+
+            $users->whereIn('users.id', $allowedIds);
+        }
+
+        if ($request->filled('search')) {
+            $search = $request->input('search');
+
+            $users->where(function ($query) use ($search) {
+                $query->SimpleNameSearch($search)
+                    ->orWhere('username', 'LIKE', '%' . $search . '%')
+                    ->orWhere('display_name', 'LIKE', '%' . $search . '%');
+            });
+        }
+
+        $users = $users->orderBy('last_name')
+            ->orderBy('first_name')
+            ->orderBy('id')
+            ->paginate(50);
+
+        foreach ($users as $user) {
+            $user->setAttribute('use_text', $user->display_name);
+            $user->setAttribute('use_image', null);
+        }
+        return (new SelectlistTransformer)->transformSelectlist($users);
+    }
+
     /**
      * Store a newly created resource in storage.
      *
@@ -744,6 +775,10 @@ class UsersController extends Controller
 
             if ($request->has('activated')) {
                 $user->activated = $request->input('activated');
+            }
+
+            if ($request->has('ldap_import')) {
+                $user->ldap_import = $request->input('ldap_import');
             }
 
             if ($request->has('permissions')) {
@@ -1000,7 +1035,11 @@ class UsersController extends Controller
         $offset = ($request->input('offset') > $total) ? $total : app('api_offset_value');
         $limit = app('api_limit_value');
 
-        $sortColumn = $request->input('sort') === 'name'
+        // Bootstrap-table sends the column's `field` value as `sort`.
+        // The accessory-name column uses field='accessory' because the
+        // transformer emits a nested {id, name} object for the link
+        // formatter, so the match string here is 'accessory', not 'name'.
+        $sortColumn = $request->input('sort') === 'accessory'
             ? 'accessories.name'
             : 'accessories_checkout.created_at';
         $order = $request->input('order') === 'asc' ? 'asc' : 'desc';
@@ -1033,7 +1072,7 @@ class UsersController extends Controller
         if ($user = User::where('id', $id)->withTrashed()->first()) {
             $this->authorize('view', $user);
 
-            $query = $user->licenses();
+            $query = $user->licenses()->with('category');
 
             if ($search = $request->input('search')) {
                 $canViewKeys = Gate::allows('viewKeys', License::class);
@@ -1118,11 +1157,15 @@ class UsersController extends Controller
      */
     public function restore($userId): JsonResponse
     {
-        $this->authorize('delete', User::class);
+        $this->authorize('restore', User::class);
 
         if ($user = User::withTrashed()->find($userId)) {
 
-            $this->authorize('delete', $user);
+            $this->authorize('restore', $user);
+
+            if (! auth()->user()->can('canEditAuthFields', $user) || ! auth()->user()->can('editableOnDemo')) {
+                return response()->json(Helper::formatStandardApiResponse('error', null, trans('general.unauthorized')), 403);
+            }
 
             if ($user->deleted_at == '') {
                 return response()->json(Helper::formatStandardApiResponse('error', trans('general.not_deleted', ['item_type' => trans('general.user')])), 200);
@@ -1130,7 +1173,7 @@ class UsersController extends Controller
 
             if ($user->restore()) {
                 // The `restore` action_log entry is written by
-                // UserObserver::restoring, no manual write here.
+                // Loggable during restore, no manual write here.
                 return response()->json(Helper::formatStandardApiResponse('success', null, trans('admin/users/message.success.restored')), 200);
             }
 

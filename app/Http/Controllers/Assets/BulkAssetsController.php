@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Assets;
 
+use App\Enums\ActionType;
 use App\Enums\FileStorage;
 use App\Events\CheckoutableCheckedIn;
 use App\Events\CheckoutablesCheckedOutInBulk;
@@ -26,11 +27,11 @@ use App\View\Label;
 use Carbon\Carbon;
 use Illuminate\Contracts\View\View;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Context;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
@@ -239,7 +240,8 @@ class BulkAssetsController extends Controller
                     return view('hardware/bulk')
                         ->with('assets', $asset_ids)
                         ->with('statuslabel_list', Helper::statusLabelList())
-                        ->with('models', $models->pluck(['model']))
+                        ->with('fieldsets', $models->pluck('custom_fieldset')->filter()->unique('id'))
+                        ->with('fieldLabels', $this->customFieldLabels($models))
                         ->with('modelNames', $modelNames);
             }
         }
@@ -267,6 +269,11 @@ class BulkAssetsController extends Controller
         // back to the plain index rather than url()->previous(), which
         // is Referer-derived and would need its own sanitize step.
         $bulk_back_url = Helper::sameOriginUrl($request->session()->pull('bulk_back_url')) ?? route('hardware.index');
+
+        // company_id=clear bypasses the company coercion below. Gate it.
+        if ($request->input('company_id') === 'clear' && ! auth()->user()->isSuperUser()) {
+            return redirect($bulk_back_url)->with('error', trans('general.insufficient_permissions'));
+        }
 
         $custom_field_columns = CustomField::pluck('db_column')->toArray();
 
@@ -306,6 +313,9 @@ class BulkAssetsController extends Controller
             || ($request->filled('supplier_id'))
             || ($request->filled('warranty_months'))
             || ($request->filled('rtd_location_id'))
+            || ($request->filled('location_id'))
+            || ($request->filled('null_rtd_location_id'))
+            || ($request->filled('null_location_id'))
             || ($request->filled('requestable'))
             || ($request->filled('company_id'))
             || ($request->filled('status_id'))
@@ -349,7 +359,7 @@ class BulkAssetsController extends Controller
                 foreach ($custom_field_columns as $key => $custom_field_column) {
                     $this->conditionallyAddItem($custom_field_column);
                 }
-                foreach ($custom_fields_to_null as $key => $custom_field_to_null) {
+                foreach (array_keys($custom_fields_to_null) as $key) {
                     $this->conditionallyAddItem($key);
                 }
 
@@ -459,31 +469,17 @@ class BulkAssetsController extends Controller
 
                 }
 
-                /**
-                 * We're changing the location ID - figure out which location we should apply
-                 * this change to:
-                 *
-                 * 0 - RTD location only
-                 * 1 - location ID and RTD location ID
-                 * 2 - location ID only
-                 *
-                 * Note: this is kinda dumb and we should just use human-readable values IMHO. - snipe
-                 */
                 if ($request->filled('rtd_location_id')) {
-
-                    if (($request->filled('update_real_loc')) && (($request->input('update_real_loc')) == '0')) {
-                        $this->update_array['rtd_location_id'] = $request->input('rtd_location_id');
-                    }
-
-                    if (($request->filled('update_real_loc')) && (($request->input('update_real_loc')) == '1')) {
-                        $this->update_array['location_id'] = $request->input('rtd_location_id');
-                        $this->update_array['rtd_location_id'] = $request->input('rtd_location_id');
-                    }
-
-                    if (($request->filled('update_real_loc')) && (($request->input('update_real_loc')) == '2')) {
-                        $this->update_array['location_id'] = $request->input('rtd_location_id');
-                    }
-
+                    $this->update_array['rtd_location_id'] = $request->input('rtd_location_id');
+                }
+                if ($request->input('null_rtd_location_id') == '1') {
+                    $this->update_array['rtd_location_id'] = null;
+                }
+                if ($request->filled('location_id')) {
+                    $this->update_array['location_id'] = $request->input('location_id');
+                }
+                if ($request->input('null_location_id') == '1') {
+                    $this->update_array['location_id'] = null;
                 }
 
                 /**
@@ -506,60 +502,30 @@ class BulkAssetsController extends Controller
                 /**
                  * Start all the custom fields shenanigans
                  */
+                if (array_key_exists('model_id', $this->update_array)) {
+                    $asset->model_id = $this->update_array['model_id'];
+                }
 
                 // Does the model have a fieldset?
-                if ($asset->model?->fieldset) {
-                    foreach ($asset->model->fieldset->fields as $field) {
+                if ($asset->custom_fieldset) {
+                    $customValues = array_intersect_key($this->update_array, array_flip($custom_field_columns));
+                    foreach ($custom_fields_to_null as $column => $value) {
+                        $customValues[$column] = null;
+                    }
 
-                        // null custom fields
-                        if ($custom_fields_to_null) {
-                            foreach ($custom_fields_to_null as $key => $custom_field_to_null) {
-                                if ($field->db_column == $key) {
-                                    $this->update_array[$field->db_column] = null;
-                                }
-                            }
+                    // As much as I would *love* to use custom_fill or something like it here,
+                    // we have historically checked for 'admin' permission here, and I don't want
+                    // to change that
+                    foreach ($asset->custom_fieldset->fields->where('field_encrypted', 1) as $field) {
+                        if (array_key_exists($field->db_column, $customValues) && Gate::allows('admin')) {
+                            $asset->{$field->db_column} = $customValues[$field->db_column];
                         }
+                        unset($customValues[$field->db_column]);
+                    }
 
-                        if ((array_key_exists($field->db_column, $this->update_array)) && ($field->field_encrypted == '1')) {
-                            if (Gate::allows('admin')) {
-                                $decrypted_old = Helper::gracefulDecrypt($field, $asset->{$field->db_column});
-
-                                /*
-                                 * Check if the decrypted existing value is different from one we just submitted
-                                 * and if not, pull it out of the object since it shouldn't really be updating at all.
-                                 * If we don't do this, it will try to re-encrypt it, and the same value encrypted two
-                                 * different times will have different values, so it will *look* like it was updated
-                                 * but it wasn't.
-                                 */
-                                if ($decrypted_old != $this->update_array[$field->db_column]) {
-                                    $asset->{$field->db_column} = Crypt::encrypt($this->update_array[$field->db_column]);
-                                } else {
-                                    /*
-                                     * Remove the encrypted custom field from the update_array, since nothing changed
-                                     */
-                                    unset($this->update_array[$field->db_column]);
-                                    unset($asset->{$field->db_column});
-                                }
-
-                                /*
-                                 * These custom fields aren't encrypted, just carry on as usual
-                                 */
-                            }
-                        } else {
-
-                            if ((array_key_exists($field->db_column, $this->update_array)) && ($asset->{$field->db_column} != $this->update_array[$field->db_column])) {
-
-                                // Check if this is an array, and if so, flatten it
-                                if (is_array($this->update_array[$field->db_column])) {
-                                    $asset->{$field->db_column} = implode(', ', $this->update_array[$field->db_column]);
-                                } else {
-                                    $asset->{$field->db_column} = $this->update_array[$field->db_column];
-                                }
-                            }
-                        }
-
-                    } // endforeach
+                    $asset->custom_fill($customValues);
                 }
+                $this->update_array = array_diff_key($this->update_array, array_flip($custom_field_columns));
 
                 // Check if it passes validation, and then try to save
                 if (! $asset->update($this->update_array)) {
@@ -937,7 +903,6 @@ class BulkAssetsController extends Controller
                 }
 
                 $target = $asset->assignedTo;
-                $originalValues = $asset->getRawOriginal();
 
                 $asset->expected_checkin = null;
                 $asset->assignedTo()->disassociate($asset);
@@ -974,6 +939,11 @@ class BulkAssetsController extends Controller
                     $query->where('id', $asset->id);
                 })->get()->each->delete();
 
+                $asset->setLogActionType(ActionType::CheckinFrom);
+                $asset->setLogTarget($target);
+                $asset->setLogNote($request->input('note'));
+                $asset->setLogActionDate($checkin_at);
+                $asset->checkin_counter++;
                 if ($asset->save()) {
                     if ($request->boolean('checkin_child_assets')) {
                         Asset::where('assigned_type', Asset::class)
@@ -981,7 +951,7 @@ class BulkAssetsController extends Controller
                             ->update(['location_id' => $asset->location_id]);
                     }
 
-                    event(new CheckoutableCheckedIn($asset, $target, $admin, $request->input('note'), $checkin_at, $originalValues));
+                    event(new CheckoutableCheckedIn($asset, $target, $admin, $request->input('note'), $checkin_at));
                 } else {
                     $errors = array_merge_recursive($errors, $asset->getErrors()->toArray());
                 }
@@ -1078,10 +1048,8 @@ class BulkAssetsController extends Controller
     }
 
     /**
-     * Apply the audit to every selected asset. Same skip-observer
-     * pattern the single-asset audit uses (AssetsController::auditStore)
-     * so the assets table update doesn't fire an extra Actionlog
-     * 'update' entry alongside the 'audit' entry logAudit() writes.
+     * Apply the audit to every selected asset. logAudit() saves the asset
+     * and its audit metadata together through the lifecycle hooks.
      */
     public function storeAudit(UploadFileRequest $request): RedirectResponse
     {
@@ -1126,7 +1094,8 @@ class BulkAssetsController extends Controller
 
         DB::transaction(function () use ($assets, $request, $submittedLocation, &$errors, &$succeeded) {
             foreach ($assets as $asset) {
-                $rowError = $this->auditSingleAsset($asset, $request, $submittedLocation);
+                $lockedAsset = Asset::whereKey($asset->id)->lockForUpdate()->firstOrFail();
+                $rowError = $this->auditSingleAsset($lockedAsset, $request, $submittedLocation);
                 if ($rowError === null) {
                     $succeeded++;
                 } else {
@@ -1159,16 +1128,13 @@ class BulkAssetsController extends Controller
      *   location_id (matches single-audit + API semantics).
      * - The audit log always records the submitted location as
      *   "where the audit happened" regardless of update_location.
-     * - unsetEventDispatcher + manual isValid() skips the observer's
-     *   redundant "update" log entry alongside the "audit" entry.
+     * - logAudit() owns the save, producing one audit entry with its changes.
      * - A single uploaded image is copied per-asset (per-row filename
      *   avoids collisions when two audits fire in the same second).
      */
     private function auditSingleAsset(Asset $asset, UploadFileRequest $request, ?Location $submittedLocation): ?array
     {
         $this->authorize('audit', $asset);
-
-        $originalValues = $asset->getRawOriginal();
 
         if ($request->filled('next_audit_date')) {
             $asset->next_audit_date = $request->input('next_audit_date');
@@ -1179,9 +1145,7 @@ class BulkAssetsController extends Controller
             $asset->location_id = $submittedLocation->id;
         }
 
-        $asset->unsetEventDispatcher();
-
-        if (! $asset->isValid() || ! $asset->save()) {
+        if (! $asset->isValid()) {
             return $asset->getErrors()->toArray();
         }
 
@@ -1194,7 +1158,6 @@ class BulkAssetsController extends Controller
             $request->input('note'),
             $submittedLocation?->id,
             $file_name,
-            $originalValues,
         );
 
         return null;
@@ -1271,7 +1234,28 @@ class BulkAssetsController extends Controller
         return view('hardware/bulk')
             ->with('assets', $asset_ids)
             ->with('statuslabel_list', Helper::statusLabelList())
-            ->with('models', $models->pluck(['model']))
+            ->with('fieldsets', $models->pluck('custom_fieldset')->filter()->unique('id'))
+            ->with('fieldLabels', $this->customFieldLabels($models))
             ->with('modelNames', $modelNames);
+    }
+
+    /**
+     * @param  Collection<int, Asset>  $assets
+     * @return array<int, list<string>>
+     */
+    protected function customFieldLabels(Collection $assets): array
+    {
+        $labels = [];
+
+        foreach ($assets as $asset) {
+            foreach ($asset->custom_fieldset->fields ?? [] as $field) {
+                $name = $asset->model?->name;
+                if ($name !== null && ! in_array($name, $labels[$field->id] ?? [], true)) {
+                    $labels[$field->id][] = $name;
+                }
+            }
+        }
+
+        return $labels;
     }
 }

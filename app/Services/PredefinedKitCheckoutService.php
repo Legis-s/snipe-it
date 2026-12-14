@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Enums\ActionType;
 use App\Events\CheckoutableCheckedOut;
 use App\Exceptions\CheckoutNotAllowed;
 use App\Models\Accessory;
@@ -240,7 +241,13 @@ class PredefinedKitCheckoutService
                         continue;
                     }
 
-                    $error = $asset->checkOut($user, $admin, $checkout_at, $expected_checkin, $note, null);
+                    // Pass the current name as the override so Asset::checkOut()
+                    // does not null it out. The sixth arg is the admin-provided
+                    // rename-at-checkout value and the method assigns it to
+                    // $this->name unconditionally. Kit checkout has no form
+                    // field for renaming, so passing the existing name
+                    // preserves the asset's name across the save.
+                    $error = $asset->checkOut($user, $admin, $checkout_at, $expected_checkin, $note, $asset->name);
                     if ($error) {
                         array_merge_recursive($errors, $asset->getErrors()->toArray());
                     }
@@ -270,6 +277,10 @@ class PredefinedKitCheckoutService
                     }
                     $locked->created_by = $admin->id;
                     $locked->assigned_to = $user->id;
+                    $locked->setLogActionType(ActionType::Checkout);
+                    $locked->setLogTarget($user);
+                    $locked->setLogNote($note);
+                    $locked->setLogQuantity(1);
                     if ($locked->save()) {
                         event(new CheckoutableCheckedOut($locked, $user, $admin, $note));
                     } else {
@@ -301,6 +312,7 @@ class PredefinedKitCheckoutService
                         'created_by' => $admin->id,
                         'assigned_to' => $user->id,
                     ]);
+                    $locked->logCheckout($note, $user);
                     event(new CheckoutableCheckedOut($locked, $user, $admin, $note));
                 }
                 // accessories
@@ -329,6 +341,7 @@ class PredefinedKitCheckoutService
                     ]);
                     $checkout->created_by = $admin->id;
                     $checkout->save();
+                    $locked->logCheckout($note, $user);
                     event(new CheckoutableCheckedOut($locked, $user, $admin, $note));
                 }
 

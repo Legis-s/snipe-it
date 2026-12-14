@@ -3,6 +3,8 @@
 namespace App\Http\Controllers\Consumables;
 
 use App\Actions\Acceptances\CreateCheckoutAcceptanceAction;
+use App\Enums\ActionType;
+use App\Events\CheckoutableCheckedOut;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\ConsumableCheckoutRequest;
@@ -96,77 +98,29 @@ class ConsumableCheckoutController extends Controller
         }
 
         $this->authorize('checkout', $consumable);
-        $target = $this->determineCheckoutTarget($request);
+        try {
+            $target = $this->determineCheckoutTarget($request);
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            return redirect()->route('consumables.checkout.show', $consumable)
+                ->with('error', trans('admin/consumables/message.checkout.user_does_not_exist'))
+                ->withInput();
+        }
         $signInPlace = $request->boolean('sign_in_place') && $target instanceof User;
         if (! $consumable->canCheckoutTo($target)) {
             return redirect()->back()->with('error', trans('general.error_user_company'));
         }
 
-        // If the quantity is not present in the request or is not a positive integer, set it to 1
-        $quantity = $request->input('checkout_qty');
-        if (! isset($quantity) || ! ctype_digit((string) $quantity) || $quantity <= 0) {
-            $quantity = 1;
-        }
+        $quantity = (int) ($request->input('checkout_qty') ?? 1);
 
-        // Make sure there is at least one available to checkout
-        if ($consumable->numRemaining() <= 0 || $quantity > $consumable->numRemaining()) {
-            return redirect()->route('consumables.index')->with('error', trans('admin/consumables/message.checkout.unavailable', ['requested' => $quantity, 'remaining' => $consumable->numRemaining()]));
-        }
+        $note = $request->input('note');
+        $checkedOut = $target instanceof User
+            ? $this->checkoutToUser($consumable, $target, $quantity, $note, $signInPlace)
+            : $consumable->checkOut($target, $quantity, $note);
 
-        $admin_user = auth()->user();
-        //        $assigned_to = e($request->input('assigned_to'));
-
-        // Check if the user exists
-        //        if (is_null($user = User::find($assigned_to))) {
-        //            // Redirect to the consumable management page with error
-        //            return redirect()->route('consumables.checkout.show', $consumable)->with('error', trans('admin/consumables/message.checkout.user_does_not_exist'))->withInput();
-        //        }
-
-        //        if (! $consumable->canCheckoutTo($user)) {
-        //            return redirect()->back()->with('error', trans('general.error_checkout_company_mismatch', [
-        //                'item' => trans('general.consumable').' "'.$consumable->name.'"',
-        //                'item_company' => $consumable->company?->name ?? trans('general.unassigned'),
-        //                'target' => trans('general.user').' "'.$user->username.'"',
-        //            ]));
-        //        }
-
-        // Update the consumable data
-        //        $consumable->assigned_to = e($request->input('assigned_user'));
-        $consumable->checkout_qty = $quantity;
-
-        // Concurrency guard. The unlocked numRemaining() check above is
-        // advisory only — two simultaneous checkout requests could both
-        // read "1 remaining", both pass the check, both attach a pivot
-        // row, and land the register at -1. Re-fetch the parent row under
-        // lockForUpdate INSIDE a transaction, re-check availability
-        // against the locked snapshot, and only then write. Mirrors the
-        // License checkout locking pattern.
-        $overAllocated = false;
-
-        $remaining = null;
-
-        DB::transaction(function () use ($consumable, $target, $quantity, $request, $signInPlace, &$remaining, &$overAllocated): void {
-            $locked = Consumable::whereKey($consumable->id)->lockForUpdate()->first();
-            $remaining = $locked?->numRemaining() ?? 0;
-
-            if ($remaining < $quantity) {
-                $overAllocated = true;
-
-                return;
-            }
-
-            $overAllocated = ! $locked->checkOut(
-                $target,
-                $quantity,
-                $request->input('note'),
-                $signInPlace,
-            );
-        });
-
-        if ($overAllocated) {
+        if (! $checkedOut) {
             return redirect()->route('consumables.index')->with('error', trans('admin/consumables/message.checkout.unavailable', [
                 'requested' => $quantity,
-                'remaining' => $consumable->fresh()->numRemaining(),
+                'remaining' => $consumable->fresh()?->numRemaining() ?? 0,
             ]));
         }
 
@@ -204,6 +158,33 @@ class ConsumableCheckoutController extends Controller
         // Redirect to the new consumable page
         return Helper::getRedirectOption($request, $consumable->id, 'Consumables')
             ->with('success', trans('admin/consumables/message.checkout.success'));
+    }
+
+    private function checkoutToUser(Consumable $consumable, User $target, int $quantity, ?string $note, bool $signInPlace): bool
+    {
+        return DB::transaction(function () use ($consumable, $target, $quantity, $note, $signInPlace): bool {
+            $locked = Consumable::whereKey($consumable->id)->lockForUpdate()->first();
+            if (! $locked || ! $locked->canCheckoutTo($target) || $locked->numRemaining() < $quantity) {
+                return false;
+            }
+
+            $consumedAt = $locked->auto_consume_on_checkout ? now() : null;
+            for ($i = 0; $i < $quantity; $i++) {
+                $locked->users()->attach($target->id, [
+                    'created_by' => auth()->id(),
+                    'note' => $note,
+                    'consumed_at' => $consumedAt,
+                ]);
+            }
+
+            $locked->checkout_qty = $quantity;
+            $checkoutLog = $locked->logCheckout($note, $target, null, $quantity);
+            $event = (new CheckoutableCheckedOut($locked, $target, auth()->user(), $note, $quantity, $signInPlace))
+                ->setCheckoutlog($checkoutLog);
+            $locked->getConnection()->afterCommit(fn () => event($event));
+
+            return true;
+        });
     }
 
     /**
@@ -455,14 +436,16 @@ class ConsumableCheckoutController extends Controller
         $consumable = $assignments->first()->consumable;
         $this->authorize('checkout', $consumable);
 
-        $now = now();
-        $consumed = 0;
-        foreach ($assignments as $assignment) {
-            $assignment->consumed_at = $now;
-            if ($assignment->save()) {
-                $consumed++;
-                $this->writeConsumeLog($consumable, $assignment);
-            }
+        // Single-shot UPDATE + one summary Actionlog with quantity=N.
+        // Per-row logs would flood the dashboard activity feed on
+        // batch close-outs. The pivot's consumed_at timestamp is the
+        // per-row audit trail. Single-row consume() still writes a
+        // targeted log.
+        $consumed = ConsumableUserAssignment::whereIn('id', $assignments->pluck('id'))
+            ->update(['consumed_at' => now()]);
+
+        if ($consumed > 0) {
+            $this->writeBulkConsumeLog($consumable, $consumed);
         }
 
         return redirect()->route('consumables.show', $consumable)
@@ -471,13 +454,18 @@ class ConsumableCheckoutController extends Controller
 
     private function writeConsumeLog(Consumable $consumable, ConsumableUserAssignment $assignment): void
     {
+        $consumable->logAndSave(ActionType::Consumed, function ($cons) use ($assignment) {
+            $cons->setLogTarget($assignment->user);
+        });
+    }
+
+    private function writeBulkConsumeLog(Consumable $consumable, int $count): void
+    {
         $log = new Actionlog;
         $log->item_type = Consumable::class;
         $log->item_id = $consumable->id;
-        $log->target_type = User::class;
-        $log->target_id = $assignment->assigned_to;
-        $log->created_at = date('Y-m-d H:i:s');
         $log->created_by = auth()->id();
+        $log->quantity = $count;
         $log->logaction('consumed');
     }
 }

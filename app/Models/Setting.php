@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Exceptions\SetupStateUnknown;
 use App\Helpers\Helper;
 use App\Models\Labels\CustomUserLabel;
 use App\Models\Labels\Label;
@@ -15,6 +16,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\App;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Watson\Validating\ValidatingTrait;
 
 /**
@@ -76,6 +78,7 @@ class Setting extends Model
     protected $casts = [
         'label2_asset_logo' => 'boolean',
         'require_checkinout_notes' => 'boolean',
+        'require_adjust_quantity_notes' => 'boolean',
         'manager_view_enabled' => 'boolean',
         'block_api_user_agents' => 'boolean',
         'block_blank_api_user_agents' => 'boolean',
@@ -141,19 +144,41 @@ class Setting extends Model
 
     /**
      * Check to see if setup process is complete.
-     *  Cache is expired on Setting model saved in EventServiceProvider.
+     *
+     * Returns false only when the database answers and the users or settings
+     * table is missing or empty (a fresh install). Any other database error
+     * means the state is unknown: a database outage must not look like a
+     * fresh install, because that reopens the setup wizard on an installed
+     * instance.
+     *
+     * @throws SetupStateUnknown when the database cannot be queried
      */
     public static function setupCompleted(): bool
     {
         try {
             $usercount = User::withTrashed()->count();
             $settingsCount = self::count();
-
-            return $usercount > 0 && $settingsCount > 0;
         } catch (\Throwable $th) {
-            Log::debug('User table and settings table DO NOT exist or DO NOT have records');
+            if (self::setupTablesMissing()) {
+                Log::debug('User table and/or settings table DO NOT exist');
 
-            // Catch the error if the tables dont exit
+                return false;
+            }
+
+            throw new SetupStateUnknown('Cannot determine whether setup is complete: '.$th->getMessage(), 0, $th);
+        }
+
+        return $usercount > 0 && $settingsCount > 0;
+    }
+
+    /**
+     * True only when the database answered and the users or settings table does not exist.
+     */
+    private static function setupTablesMissing(): bool
+    {
+        try {
+            return ! (Schema::hasTable('users') && Schema::hasTable('settings'));
+        } catch (\Throwable) {
             return false;
         }
     }
@@ -302,6 +327,19 @@ class Setting extends Model
         // regexes below see the same token stream the browser will.
         $custom_css = preg_replace('#/\*.*?\*/#s', '', (string) $custom_css);
 
+        // Custom-property declarations (`--name: ...`) let a planter stash
+        // an arbitrary value that `var(--name)` can inject into a url()
+        // argument at computed-value time, bypassing the literal-text
+        // check further down. A planter could also override one of
+        // Snipe-IT's own `:root` variables and feed it back into any
+        // builtin rule that reads it.
+        // CSS reads existing variables via `var(--primary-color)`
+        // but does not need to declare new ones, so refuse any CSS that
+        // declares a custom property.
+        if (preg_match('/--[a-zA-Z0-9_-]+\s*:/', $custom_css)) {
+            return '';
+        }
+
         // \b (word boundary) instead of \s+ so `@import"url"` and
         // `@import/*c*/"url"` (both valid CSS tokenizations that a
         // \s+ pattern would leave in place) still get stripped. \b
@@ -331,6 +369,22 @@ class Setting extends Model
                 // literal against the scheme regex below would miss the
                 // bypass.
                 if ($value === '' || str_contains($value, '\\')) {
+                    return '';
+                }
+
+                // Reject any url() value containing an ASCII control
+                // byte. Browsers strip leading C0 bytes during URL
+                // parsing, so a scheme hidden behind a control byte
+                // cloaks itself past the scheme regex below.
+                if (preg_match('/[\x00-\x1F\x7F]/', $value)) {
+                    return '';
+                }
+
+                // Defense in depth against the custom-property stash path
+                // caught above. If a later edit relaxes the --* declaration
+                // guard, we still refuse any url() value that resolves
+                // through var(). See GHSA-gmvp-6qh3-5xm6.
+                if (stripos($value, 'var(') !== false) {
                     return '';
                 }
 

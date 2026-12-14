@@ -2,18 +2,14 @@
 
 namespace App\Http\Controllers\Assets;
 
-use App\Events\CheckoutableCheckedIn;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\AssetCheckinRequest;
 use App\Http\Traits\MigratesLegacyAssetLocations;
 use App\Models\Asset;
-use App\Models\CheckoutAcceptance;
-use App\Models\LicenseSeat;
 use App\Models\Location;
 use App\Models\Statuslabel;
 use Illuminate\Contracts\View\View;
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\RedirectResponse;
 
 class AssetCheckinController extends Controller
@@ -42,9 +38,6 @@ class AssetCheckinController extends Controller
         if (! $asset->model) {
             return redirect()->route('hardware.show', $asset->id)->with('error', trans('admin/hardware/general.model_invalid_fix'));
         }
-
-        // Invoke the validation to see if the audit will complete successfully
-        $asset->setRules($asset->getRules() + $asset->customFieldValidationRules());
 
         if ($asset->isInvalid()) {
             // Also flash the specific error messages so they surface
@@ -147,7 +140,7 @@ class AssetCheckinController extends Controller
         }
 
         // Add any custom fields that should be included in the checkout
-        $asset->customFieldsForCheckinCheckout('display_checkin');
+        $asset->custom_fill($request, false, 'display_checkin');
 
         $this->migrateLegacyLocations($asset);
 
@@ -187,44 +180,21 @@ class AssetCheckinController extends Controller
             $asset->{$field} = $submittedLocation->id;
         }
 
-        $originalValues = $asset->getRawOriginal();
-
         // Handle last checkin date
         $checkin_at = date('Y-m-d H:i:s');
         if (($request->filled('checkin_at')) && ($request->input('checkin_at') != date('Y-m-d'))) {
-            $originalValues['action_date'] = $checkin_at;
+
             $checkin_at = $request->input('checkin_at');
 
         }
         $asset->last_checkin = $checkin_at;
 
-        $asset->licenseseats->each(function (LicenseSeat $seat) {
-            $seat->update(['assigned_to' => null]);
-        });
-
-        // Get all pending Acceptances for this asset and delete them
-        $acceptances = CheckoutAcceptance::pending()->whereHasMorph('checkoutable',
-            [Asset::class],
-            function (Builder $query) use ($asset) {
-                $query->where('id', $asset->id);
-            })->get();
-        $acceptances->map(function ($acceptance) {
-            $acceptance->delete();
-        });
-
         session()->put('redirect_option', $request->input('redirect_option'));
 
         // Add any custom fields that should be included in the checkout
-        $asset->customFieldsForCheckinCheckout('display_checkin');
+        $asset->custom_fill($request, false, 'display_checkin');
 
-        if ($asset->save()) {
-            // Update the location of any child assets
-            Asset::where('assigned_type', Asset::class)
-                ->where('assigned_to', $asset->id)
-                ->update(['location_id' => $asset->location_id]);
-
-            event(new CheckoutableCheckedIn($asset, $target, auth()->user(), $request->input('note'), $checkin_at, $originalValues));
-
+        if ($asset->saveCheckin($target, auth()->user(), $request->input('note'), $checkin_at)) {
             return Helper::getRedirectOption($request, $asset->id, 'Assets')
                 ->with('success', trans('admin/hardware/message.checkin.success'));
         }

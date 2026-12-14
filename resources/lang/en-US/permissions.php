@@ -58,12 +58,12 @@ return [
 
     'assetscheckin' => [
         'name' => 'Check In',
-        'note' => 'Check assets back into inventory that are currently checked out.',
+        'note' => 'Check assets back into inventory that are currently checked out. If the asset has license seats attached, those seats are released back to the free pool as part of the check-in, even if the user does not have the Check In license permission.',
     ],
 
     'assetscheckout' => [
         'name' => 'Check Out',
-        'note' => 'Assign assets in inventory by checking them out.',
+        'note' => 'Assign assets in inventory by checking them out. If the asset has license seats attached, those seats follow the asset to the new assignee, even if the user does not have the Check Out license permission.',
     ],
 
     'assetsaudit' => [
@@ -256,7 +256,7 @@ return [
     ],
     'usersview' => [
         'name' => 'View Users',
-        'note' => 'Note that users with this permission will also be able to see (not modify or delete) files uploaded to the user as well. Users with this permission will also be able to view edit and checkin history.',
+        'note' => 'Users with this permission will also be able to view edit and checkin history. Access to files uploaded to a user is gated separately by the Manage User Files permission.',
     ],
     'userscreate' => [
         'name' => 'Create New Users',

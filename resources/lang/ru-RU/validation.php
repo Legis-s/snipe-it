@@ -186,8 +186,10 @@ return [
     'ulid' => 'Поле :attribute должно быть корректным значением UUID.',
     'uuid' => 'Поле :attribute должно быть корректным значением UUID.',
     'valid_css_color' => 'Поле :attribute должно содержать корректный цвет CSS (hex, rgb, rgba, hsl или hsla).',
+    'eloquent_model_class' => 'The :attribute field must be the fully-qualified class name of an Eloquent model.',
     'fmcs_company' => 'Поле :attribute обязательно, поскольку включена полная поддержка нескольких компаний и запрещены объекты без компании.',
     'fmcs_location' => 'Местоположение «:location» принадлежит компании :location_company, которая не совпадает с выбранной компанией.',
+    'fmcs_target_compat' => 'The :attribute does not belong to a company this user can report to.',
     'is_unique_across_company_and_location' => 'Значение :attribute должно быть уникальным в пределах выбранной компании и местоположения.',
 
     /*

@@ -21,7 +21,6 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -39,11 +38,9 @@ class ViewAssetsController extends Controller
     {
         $fieldArray = [];
         foreach ($user->assets as $asset) {
-            if ($asset->model && $asset->model->fieldset) {
-                foreach ($asset->model->fieldset->fields as $field) {
-                    if ($field->display_in_user_view == '1') {
-                        $fieldArray[$field->db_column] = $field->name;
-                    }
+            if ($asset->custom_fieldset) {
+                foreach ($asset->custom_fieldset->fields->where('display_in_user_view', 1) as $field) {
+                    $fieldArray[$field->db_column] = $field->name;
                 }
             }
         }
@@ -52,52 +49,45 @@ class ViewAssetsController extends Controller
     }
 
     /**
-     * Get list of users viewable by the current user.
+     * Determine whether the current user can view other users.
      */
-    private function getViewableUsers(User $authUser): Collection
+    private function canViewOtherUsers(User $authUser): bool
     {
-        // SuperAdmin sees all users
         if ($authUser->isSuperUser()) {
-            return User::select('id', 'first_name', 'last_name', 'username')
-                ->where('activated', 1)
-                ->orderBy('last_name')
-                ->orderBy('first_name')
-                ->get();
+            return User::where('activated', 1)
+                ->where('id', '!=', $authUser->id)
+                ->exists();
         }
 
-        // Regular manager sees only their subordinates + self
-        $managedUsers = $authUser->getAllSubordinates();
-
-        // If user has subordinates, show them with self at beginning
-        if ($managedUsers->count() > 0) {
-            return collect([$authUser])->merge($managedUsers)
-                ->sortBy('last_name')
-                ->sortBy('first_name');
-        }
-
-        // User has no subordinates, only sees themselves
-        return collect([$authUser]);
+        return $authUser->getAllSubordinates()->isNotEmpty();
     }
 
     /**
-     * Get the selected user ID from request or default to current user.
+     * Get the selected user ID or default to the current user.
      */
-    private function getSelectedUserId(Request $request, Collection $subordinates, int $defaultUserId): int
+    private function getSelectedUserId(Request $request, User $authUser): int
     {
-        // If no subordinates or no user_id in request, return default
-        if ($subordinates->count() <= 1 || ! $request->filled('user_id')) {
-            return $defaultUserId;
+        if (!$request->filled('user_id')) {
+            return $authUser->id;
         }
 
         $requestedUserId = (int) $request->input('user_id');
 
-        // Validate if the requested user is allowed
-        if ($subordinates->contains('id', $requestedUserId)) {
-            return $requestedUserId;
+        if ($requestedUserId === $authUser->id) {
+            return $authUser->id;
         }
 
-        // If invalid ID or not authorized, return default
-        return $defaultUserId;
+        if ($authUser->isSuperUser()) {
+            return User::where('activated', 1)
+                ->whereKey($requestedUserId)
+                ->exists()
+                ? $requestedUserId
+                : $authUser->id;
+        }
+
+        return $authUser->getAllSubordinates()->contains('id', $requestedUserId)
+            ? $requestedUserId
+            : $authUser->id;
     }
 
     /**
@@ -107,20 +97,20 @@ class ViewAssetsController extends Controller
     {
         $authUser = auth()->user();
         $settings = Setting::getSettings();
-        $subordinates = collect();
+        $canViewOtherUsers = false;
         $selectedUserId = $authUser->id;
 
         // Process manager view if enabled
         if ($settings->manager_view_enabled) {
-            $subordinates = $this->getViewableUsers($authUser);
-            $selectedUserId = $this->getSelectedUserId($request, $subordinates, $authUser->id);
+            $canViewOtherUsers = $this->canViewOtherUsers($authUser);
+            $selectedUserId = $this->getSelectedUserId($request, $authUser);
         }
 
         // Load the data for the user to be viewed (either auth user or selected subordinate)
         $userToView = User::with([
             'assets',
             'assets.model',
-            'assets.model.fieldset.fields',
+            'assets.custom_fieldset.fields',
             'consumables',
             'accessories',
             'licenses',
@@ -140,7 +130,7 @@ class ViewAssetsController extends Controller
             'user' => $userToView, // Use 'user' for compatibility with the existing view
             'field_array' => $fieldArray,
             'settings' => $settings,
-            'subordinates' => $subordinates,
+            'canViewOtherUsers' => $canViewOtherUsers,
             'selectedUserId' => $selectedUserId,
         ]);
     }
@@ -180,7 +170,7 @@ class ViewAssetsController extends Controller
         // information falls out of comparing $requestingUser to
         // the auth id.
         $cancel_by_admin = $requestingUser !== null
-            && (int) $requestingUser !== (int) auth()->id();
+            && (int) $requestingUser !== auth()->id();
         $fullItemType = 'App\\Models\\'.studly_case($itemType);
 
         if ($itemType == 'asset_model') {

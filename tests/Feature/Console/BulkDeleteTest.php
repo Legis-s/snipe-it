@@ -2,9 +2,11 @@
 
 namespace Tests\Feature\Console;
 
+use App\Enums\ActionType;
 use App\Events\CheckoutableCheckedIn;
 use App\Mail\BulkDeleteReportMail;
 use App\Models\Accessory;
+use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\CheckoutAcceptance;
 use App\Models\Company;
@@ -17,7 +19,9 @@ use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Testing\PendingCommand;
+use RuntimeException;
 use Tests\TestCase;
 
 class BulkDeleteTest extends TestCase
@@ -131,6 +135,68 @@ class BulkDeleteTest extends TestCase
             ->assertExitCode(0);
 
         $this->assertSoftDeleted($asset);
+    }
+
+    public function test_asset_checkin_uses_the_assignment_and_counter_from_the_locked_record(): void
+    {
+        $admin = User::factory()->superuser()->create();
+        $company = Company::factory()->create();
+        $asset = Asset::factory()->for($company)->assignedToUser()->create(['checkin_counter' => 0]);
+        $newHolder = User::factory()->forCompany($company->id)->create();
+        $changed = false;
+        Asset::retrieved(function (Asset $retrieved) use ($asset, $newHolder, &$changed): void {
+            if ($retrieved->is($asset) && ! $changed) {
+                $changed = true;
+                DB::table('assets')->where('id', $asset->id)->update([
+                    'assigned_to' => $newHolder->id,
+                    'checkin_counter' => 10,
+                ]);
+            }
+        });
+
+        $this->runCommand($admin, [$company->id], ['assets'])->assertExitCode(0);
+
+        $this->assertTrue($changed);
+        $this->assertSame(11, (int) $asset->fresh()->checkin_counter);
+        $this->assertNull($asset->fresh()->assigned_to);
+        $log = $asset->assetlog()->where('action_type', ActionType::CheckinFrom->value)->sole();
+        $this->assertSame($newHolder->id, $log->target_id);
+    }
+
+    public function test_asset_checkin_rolls_back_related_changes_when_logging_fails(): void
+    {
+        Event::fake([CheckoutableCheckedIn::class]);
+        $admin = User::factory()->superuser()->create();
+        $company = Company::factory()->create();
+        $user = User::factory()->forCompany($company->id)->create();
+        $asset = Asset::factory()->for($company)->assignedToUser($user)->create(['checkin_counter' => 0]);
+        $seat = LicenseSeat::factory()->create(['asset_id' => $asset->id, 'assigned_to' => $user->id]);
+        $acceptance = CheckoutAcceptance::factory()->withoutActionLog()->pending()->create([
+            'checkoutable_type' => Asset::class,
+            'checkoutable_id' => $asset->id,
+            'assigned_to_id' => $user->id,
+        ]);
+        Actionlog::saving(function (Actionlog $log) use ($asset): void {
+            if ($log->item_type === Asset::class && $log->item_id === $asset->id
+                && $log->action_type === ActionType::CheckinFrom->value) {
+                throw new RuntimeException('Checkin log failed');
+            }
+        });
+
+        try {
+            $this->runCommand($admin, [$company->id], ['assets'], sendNotifications: true)->run();
+            $this->fail('The log failure must stop the checkin and deletion.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Checkin log failed', $exception->getMessage());
+        }
+
+        $this->assertNotSoftDeleted($asset);
+        $this->assertSame($user->id, $asset->fresh()->assigned_to);
+        $this->assertSame(0, (int) $asset->fresh()->checkin_counter);
+        $this->assertSame($user->id, $seat->fresh()->assigned_to);
+        $this->assertDatabaseHas('checkout_acceptances', ['id' => $acceptance->id]);
+        $this->assertHasTheseActionLogs($asset, ['create']);
+        Event::assertNotDispatched(CheckoutableCheckedIn::class);
     }
 
     public function test_asset_is_hard_deleted(): void
@@ -458,6 +524,74 @@ class BulkDeleteTest extends TestCase
             ->assertExitCode(0);
 
         $this->assertDatabaseHas('users', ['id' => $admin->id, 'deleted_at' => null]);
+    }
+
+    
+    public function test_user_avatar_delete_cannot_escape_avatars_prefix(): void
+    {
+        Storage::fake('public');
+        Storage::disk('public')->put('barcodes/target.png', 'legitimate barcode asset');
+        Storage::disk('public')->put('avatars/target.png', 'legitimate avatar file');
+
+        $admin = User::factory()->superuser()->create();
+        $company = Company::factory()->create();
+        $user = User::factory()->forCompany($company->id)->create([
+            'activated' => 1,
+            'avatar' => 'https://x/../../../barcodes/target.png',
+        ]);
+
+        $this->runCommand($admin, [$company->id], ['users'], deleteFiles: true)
+            ->assertExitCode(0);
+
+        Storage::disk('public')->assertExists('barcodes/target.png');
+    }
+
+    /**
+     * The authoritative URL short-circuit on the delete sink: an OAuth
+     * avatar URL (Google, Microsoft, Gravatar) does not point at anything
+     * on this disk, so BulkDelete must not reach Flysystem with it at
+     * all. basename on a URL would additionally collide with an unrelated
+     * legitimately-named file inside `avatars/`. GHSA-fr6v-rhmg-9h3p.
+     */
+    public function test_user_delete_does_not_touch_disk_for_external_avatar(): void
+    {
+        Storage::fake('public');
+        Storage::disk('public')->put('avatars/photo.jpg', 'legitimate other-user avatar');
+
+        $admin = User::factory()->superuser()->create();
+        $company = Company::factory()->create();
+        $user = User::factory()->forCompany($company->id)->create([
+            'activated' => 1,
+            'avatar' => 'https://lh3.googleusercontent.com/a/some-path/photo.jpg',
+        ]);
+
+        $this->runCommand($admin, [$company->id], ['users'], deleteFiles: true)
+            ->assertExitCode(0);
+
+        Storage::disk('public')->assertExists('avatars/photo.jpg');
+    }
+
+    /**
+     * Positive control: a legitimate avatar file at the expected path is
+     * removed by the command when file deletion is enabled, so the two
+     * guards above are not simply short-circuiting every delete.
+     */
+    public function test_user_delete_removes_legitimate_avatar_file(): void
+    {
+        Storage::fake('public');
+        Storage::disk('public')->put('avatars/user-42.png', 'legitimate avatar');
+
+        $admin = User::factory()->superuser()->create();
+        $company = Company::factory()->create();
+        $user = User::factory()->forCompany($company->id)->create([
+            'activated' => 1,
+            'avatar' => 'user-42.png',
+        ]);
+
+        $this->runCommand($admin, [$company->id], ['users'], deleteFiles: true)
+            ->assertExitCode(0);
+
+        Storage::disk('public')->assertMissing('avatars/user-42.png');
     }
 
     // ---------------------------------------------------------------------------
