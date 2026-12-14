@@ -2,14 +2,21 @@
 
 namespace App\Models\Traits;
 
+use App\Enums\ActionType;
 use App\Exceptions\MissingLogTarget;
 use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\CompanyableScope;
-use App\Models\ICompanyableChild;
+use App\Models\Contracts\CompanyableChild;
+use App\Models\Contracts\HasCustomFields;
+use App\Models\Group;
 use App\Models\License;
 use App\Models\LicenseSeat;
 use App\Models\Location;
+use App\Models\Maintenance;
+use App\Models\OrderItem;
+use App\Models\SCIMGroup;
+use App\Models\SCIMUser;
 use App\Models\Setting;
 use App\Models\User;
 use App\Notifications\AuditNotification;
@@ -17,8 +24,10 @@ use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Exception\ServerException;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Osama\LaravelTeamsNotification\TeamsNotification;
@@ -28,6 +37,340 @@ trait Loggable
 {
     // an attribute for setting whether or not the item was imported
     public ?bool $imported = false;
+
+    /**
+     * Lifecycle log written by the latest save, if any.
+     */
+    protected ?Actionlog $currentActionLog = null;
+
+    protected ?OrderItem $order_item = null;
+
+    /**
+     * Per-request memoization slot for historyCount(). Declared on the
+     * trait so Eloquent's attribute-magic path does not intercept
+     * reads/writes to it as a dynamic attribute.
+     */
+    protected ?int $cachedHistoryCount = null;
+
+    protected ?ActionType $action_type = null;
+
+    protected ?string $log_note = null;
+
+    protected ?Location $log_location = null;
+
+    protected ?int $log_quantity = null;
+
+    protected ?Model $log_target = null;
+
+    protected ?string $log_filename = null;
+
+    protected mixed $log_action_date = null;
+
+    public function setOrderItem(?OrderItem $order_item): self
+    {
+        $this->order_item = $order_item;
+
+        return $this;
+    }
+
+    /**
+     * Canonical class name for an `action_logs.item_type` /
+     * `action_logs.target_type` column. `SCIMUser` and `SCIMGroup`
+     * are subclasses of `User` and `Group` that share the same
+     * table and exist only to route SCIM library stuff. Logging
+     * them as their SCIM subclass names leaves `action_logs` rows
+     * the frontend cannot link and potentally missing data when
+     * filtered by target_type User, etc. Normalize these so the stored
+     * type is always the correct canonical model.
+     */
+    protected static function normalizeLoggableClass(mixed $modelOrClass): string
+    {
+        if ($modelOrClass === null) {
+            return '';
+        }
+
+        $class = is_object($modelOrClass) ? $modelOrClass::class : (string) $modelOrClass;
+
+        return match ($class) {
+            SCIMUser::class => User::class,
+            SCIMGroup::class => Group::class,
+            default => $class,
+        };
+    }
+
+    public static function bootLoggable(): void
+    {
+        self::saving(function (self $item): void {
+            $item->validateLogTarget();
+        });
+
+        self::updating(function (self $item) {
+            if (! $item->action_type) {
+                \Log::debug('UPDATING! Because action_type was blank');
+                $item->action_type = ActionType::Update;
+            } else {
+                \Log::debug('NOT updating because action_type is: '.$item->action_type->name);
+            }
+        });
+
+        self::creating(function (self $item) {
+            $item->action_type = ActionType::Create;
+        });
+
+        self::deleting(function (self $item) {
+            $item->action_type = ActionType::Delete;
+        });
+
+        // Restoring is a SoftDeletes event. Only register the hook
+        // on models that actually use SoftDeletes.
+        if (in_array(\Illuminate\Database\Eloquent\SoftDeletes::class, class_uses_recursive(static::class), true)) {
+            self::restoring(function (self $item) {
+                $item->action_type = ActionType::Restore;
+            });
+        }
+
+        self::deleted(function (self $item) {
+            $item->log_lifecycle_events();
+        });
+
+        self::saved(function (self $item) {
+            $item->log_lifecycle_events();
+        });
+    }
+
+    public function log_lifecycle_events(): void
+    {
+        $this->currentActionLog = null;
+        if ($this->action_type === null) {
+            return;
+        }
+        $this->validateLogTarget();
+
+        if ($this->action_type === ActionType::Update && $this instanceof Asset
+            && $this->isDirty(['assigned_to', 'last_checkout', 'checkout_counter', 'checkin_counter', 'requests_counter', 'deleted_at'])) {
+            $this->resetLogHelpers();
+
+            return;
+        }
+
+        $changed = $this->customizeLogMetadata($this->action_type, $this->get_changes());
+        if ($changed === [] && $this->action_type === ActionType::Update) {
+            $this->resetLogHelpers();
+
+            return;
+        }
+
+        $log = $this->makeLifecycleLog($changed);
+        if (! $log->logaction($this->action_type)) {
+            throw new \RuntimeException('Could not save action log.');
+        }
+        $this->currentActionLog = $log;
+        $this->resetLogHelpers();
+    }
+
+    /**
+     * @param  array<string, mixed>  $changed
+     */
+    protected function makeLifecycleLog(array $changed): Actionlog
+    {
+        $logAction = new Actionlog;
+        $logAction->item_type = self::normalizeLoggableClass($this);
+        $logAction->item_id = $this->id;
+        $logAction->action_date = $this->log_action_date ?? date('Y-m-d H:i:s');
+        if (in_array($this->action_type, [ActionType::Checkout, ActionType::CheckinFrom, ActionType::Audit], true)) {
+            $logAction = $this->determineLogItemType($logAction);
+            $logAction->company_id = $this->resolveLoggableCompanyId();
+        }
+        $logAction->created_at = now();
+        $logAction->created_by = auth()->id();
+        $this->setLifecycleLogTarget($logAction);
+        if ($this->log_note !== null || ! ($this instanceof Maintenance)) {
+            $logAction->note = $this->log_note;
+        }
+        $logAction->filename = $this->log_filename;
+        $location = $this->log_location;
+        if ($location === null && $this->action_type === ActionType::Checkout) {
+            $target = $this->log_target;
+            $location = $target instanceof Location ? $target : $target?->getAttribute('location');
+        }
+        $logAction->location()->associate($location);
+        // Fallback to the model's own created_by so seeder / artisan
+        // paths (no authenticated user) still attribute the create log
+        // to a real user. On web requests auth()->id() is always set,
+        // so the fallback never engages there.
+        if ($this->action_type === ActionType::Create) {
+            $logAction->created_by = auth()->id() ?? $this->created_by;
+        }
+        if ($this->imported) {
+            $logAction->setActionSource('importer');
+        }
+        $logAction->log_meta = json_encode($changed);
+
+        $this->setLifecycleLogQuantity($logAction);
+
+        return $logAction;
+    }
+
+    protected function setLifecycleLogTarget(Actionlog $logAction): void
+    {
+        if ($this->log_target !== null) {
+            $logAction->target_type = self::normalizeLoggableClass($this->log_target);
+            $logAction->target_id = $this->log_target->getKey();
+
+            return;
+        }
+        if ($this instanceof User && $this->action_type !== ActionType::Create) {
+            // Users are a weird exception where they target themselves on changes (but not on Create)
+            $logAction->target()->associate($this);
+        }
+        if ($this instanceof Maintenance) {
+            // a Maintenance action has a *real* target of whatever is being maintained (->item)
+            $logAction->target()->associate($this->item);
+            if (in_array($this->action_type, [ActionType::Create, ActionType::Delete], true)) {
+                // Another oddity - actionlog 'note' apparently propagates the maintenance note on Create/Delete?
+                $logAction->note = $this->notes;
+            }
+        }
+    }
+
+    protected function setLifecycleLogQuantity(Actionlog $logAction): void
+    {
+        // if we have an *explicitly* set Quantity, use that:
+        if ($this->log_quantity !== null) {
+            $logAction->quantity = $this->log_quantity;
+
+            return;
+        }
+        if ($this->order_item) {
+            $logAction->order_item_id = $this->order_item->id;
+            $logAction->quantity = $this->order_item->qty;
+            $this->order_item = null;
+        } elseif ($this->action_type === ActionType::Create
+            && array_key_exists('qty', $this->getAttributes())) {
+            $logAction->quantity = (int) $this->getAttributes()['qty'];
+        }
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected function maskedLogFields(): array
+    {
+        return [];
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    protected function allowedLogFields(): ?array
+    {
+        return null;
+    }
+
+    /**
+     * @param  list<string>|null  $limit_keys
+     * @return array<string, array{old: mixed, new: mixed}>
+     */
+    public function get_changes(?array $limit_keys = null): array
+    {
+        $masked_fields_hash = array_flip($this->maskedLogFields());
+        $changed = [];
+
+        $originalValues = $this->getLoggableOriginalValues($limit_keys);
+        foreach ($originalValues as $key => $oldValue) {
+            $newValue = $this->getAttributes()[$key];
+
+            // special-case handling for 'permissions' key of Users
+            if ($key === 'permissions' and $this instanceof User) {
+                $permissionChanges = $this->getPermissionChanges($oldValue, $newValue);
+                if ($permissionChanges !== null) {
+                    $changed['permissions'] = $permissionChanges;
+                }
+
+                continue;
+            }
+
+            if (array_key_exists($key, $this->getAttributes()) && $oldValue != $this->getAttributes()[$key]) {
+                if (array_key_exists($key, $masked_fields_hash)) {
+                    // Do not store the hashed password (or any other 'masked' field) in changes
+                    $changed[$key]['old'] = '*************';
+                    $changed[$key]['new'] = '*************';
+                } else {
+                    $changed[$key]['old'] = $oldValue;
+                    $changed[$key]['new'] = $newValue;
+                }
+            }
+            // NOTE - if the attribute exists in $originalValues, but *not* in ->getAttributes(), it isn't added to $changed
+        }
+
+        return $changed;
+    }
+
+    /**
+     * @param  list<string>|null  $limitKeys
+     * @return array<string, mixed>
+     */
+    protected function getLoggableOriginalValues(?array $limitKeys): array
+    {
+        $originalValues = $this->getRawOriginal();
+        $allowedFields = $this->allowedLogFields();
+
+        if ($allowedFields) {
+            // "disallowed" field at the _model_ level, do not log it
+            $originalValues = array_intersect_key($originalValues, array_flip($allowedFields));
+        }
+
+        if ($limitKeys) {
+            // key limited at the *call site* - for checkin, checkout
+            // - things where you want to limit the changeable fields
+            $originalValues = array_intersect_key($originalValues, array_flip($limitKeys));
+        }
+
+        // Eloquent bumps updated_at automatically on every save. Drop it so timestamps
+        // aren't part of the change the history shows.
+        unset($originalValues[$this->getUpdatedAtColumn()]);
+
+        return $originalValues;
+    }
+
+    /**
+     * @return array{old: string|false, new: string|false}|null
+     */
+    protected function getPermissionChanges(?string $oldValue, ?string $newValue): ?array
+    {
+        // Compare decoded to avoid spurious diffs from key reordering or type coercion.
+        $oldDecoded = json_decode($oldValue ?? '{}', true) ?: [];
+        $newDecoded = json_decode($newValue ?? '{}', true) ?: [];
+        if ($oldDecoded == $newDecoded) {
+            return null;
+        }
+
+        // Only log the permission keys that actually changed.
+        $diffOld = [];
+        $diffNew = [];
+        foreach (array_unique(array_merge(array_keys($oldDecoded), array_keys($newDecoded))) as $permKey) {
+            $oldPerm = $oldDecoded[$permKey] ?? null;
+            $newPerm = $newDecoded[$permKey] ?? null;
+            $normalizedOld = $this->normalizePermissionForLog($oldPerm);
+            $normalizedNew = $this->normalizePermissionForLog($newPerm);
+            if ($normalizedOld !== $normalizedNew) {
+                $diffOld[$permKey] = $oldPerm;
+                $diffNew[$permKey] = $newPerm;
+            }
+        }
+
+        if (! empty($diffOld) || ! empty($diffNew)) {
+            return ['old' => json_encode($diffOld), 'new' => json_encode($diffNew)];
+        }
+
+        return null;
+    }
+
+    protected function normalizePermissionForLog(mixed $value): mixed
+    {
+        // null and "0" are both "inherit" — treat them as equivalent
+        return in_array($value, [null, '0', 0], true) ? null : $value;
+    }
 
     /**
      * @return MorphMany
@@ -52,6 +395,55 @@ trait Loggable
                 $query->where('target_type', '=', static::class)
                     ->where('target_id', '=', $this->getKey());
             });
+    }
+
+    /**
+     * Recent history entries for the Timeline blade component, with the
+     * morph relations eager-loaded so rendering does not N+1 on the
+     * item / target / asset-model lookups each presenter triggers.
+     */
+    public function recentHistory(int $limit = 8)
+    {
+        return $this->history()
+            ->with([
+                'item' => function ($morphTo) {
+                    $morphTo->morphWith([
+                        Asset::class => ['model'],
+                        Maintenance::class => ['asset.model'],
+                    ]);
+                },
+                'target' => function ($morphTo) {
+                    $morphTo->morphWith([
+                        Asset::class => ['model'],
+                    ]);
+                },
+            ])
+            ->latest()
+            ->limit($limit)
+            ->get();
+    }
+
+    /**
+     * Total history-entry count, memoized per model instance so the
+     * tab badge, the timeline's "+N more" footer, and anything else
+     * that asks for this count share one SQL query per request.
+     */
+    public function historyCount(): int
+    {
+        if (! isset($this->cachedHistoryCount)) {
+            $this->cachedHistoryCount = $this->history()->count();
+        }
+
+        return $this->cachedHistoryCount;
+    }
+
+    /**
+     * How many history entries exist beyond the timeline's visible
+     * `$limit` window, for the "+N more" footer link.
+     */
+    public function additionalHistoryCount(int $limit): int
+    {
+        return max(0, $this->historyCount() - $limit);
     }
 
     public function getHistory(Request $request)
@@ -131,8 +523,6 @@ trait Loggable
      *
      * @since  [v3.4]
      *
-     * @return Actionlog
-     *
      * @throws MissingLogTarget When the caller couldn't hand us a valid
      *                          target. Deliberately typed so callers wrapping
      *                          their work in a DB::transaction can catch it
@@ -140,82 +530,14 @@ trait Loggable
      *                          return a proper 4xx response body instead of
      *                          letting an unhandled 500 leak into the caller.
      */
-    public function logCheckout($note, $target, $action_date = null, $originalValues = [], $quantity = 1)
+    public function logCheckout(?string $note, ?Model $target, mixed $action_date = null, int $quantity = 1): Actionlog
     {
-
-        $log = new Actionlog;
-
-        $fields_array = [];
-
-        $log = $this->determineLogItemType($log);
-        if (auth()->user()) {
-            $log->created_by = auth()->id();
-        }
-
-        if (! isset($target)) {
-            throw new MissingLogTarget('All checkout logs require a target.');
-        }
-
-        if (! isset($target->id)) {
-            throw new MissingLogTarget('That target seems invalid (no target ID available).');
-        }
-
-        $log->target_type = get_class($target);
-        $log->target_id = $target->id;
-
-        // Figure out what the target is
-        if ($log->target_type == Location::class) {
-            $log->location_id = $target->id;
-        } elseif ($log->target_type == Asset::class) {
-            $log->location_id = $target->location_id;
-        } else {
-            $log->location_id = $target->location_id;
-        }
-
-        if (static::class == Asset::class) {
-            if ($asset = Asset::find($log->item_id)) {
-
-                // add the custom fields that were changed
-                if ($asset->model->fieldset) {
-                    $fields_array = [];
-                    foreach ($asset->model->fieldset->fields as $field) {
-                        if ($field->display_checkout == 1) {
-                            $fields_array[$field->db_column] = $asset->{$field->db_column};
-                        }
-                    }
-                }
-            }
-        }
-
-        $log->note = $note;
-        $log->action_date = $action_date;
-        $log->quantity = $quantity;
-        $log->company_id = $this->resolveLoggableCompanyId();
-
-        $changed = [];
-        $array_to_flip = array_keys($fields_array);
-        $array_to_flip = array_merge($array_to_flip, ['name', 'status_id', 'location_id', 'expected_checkin', 'requestable']);
-        $originalValues = array_intersect_key($originalValues, array_flip($array_to_flip));
-
-        foreach ($originalValues as $key => $value) {
-            // TODO - action_date isn't a valid attribute of any first-class object, so we might want to remove this?
-            if ($key == 'action_date' && $value != $action_date) {
-                $changed[$key]['old'] = $value;
-                $changed[$key]['new'] = is_string($action_date) ? $action_date : $action_date->format('Y-m-d H:i:s');
-            } elseif (array_key_exists($key, $this->getAttributes()) && $value != $this->getAttributes()[$key]) {
-                $changed[$key]['old'] = $value;
-                $changed[$key]['new'] = $this->getAttributes()[$key];
-            }
-            // NOTE - if the attribute exists in $originalValues, but *not* in ->getAttributes(), it isn't added to $changed
-        }
-
-        if (! empty($changed)) {
-            $log->log_meta = json_encode($changed);
-        }
-
-        $log->logaction('checkout');
-
-        return $log;
+        return $this->runTransitionalLogAction(ActionType::Checkout, function (self $item) use ($target, $note, $quantity, $action_date): void {
+            $item->setLogTarget($target);
+            $item->setLogNote($note);
+            $item->setLogQuantity($quantity);
+            $item->setLogActionDate($action_date);
+        });
     }
 
     /**
@@ -228,7 +550,7 @@ trait Loggable
             $log->item_type = License::class;
             $log->item_id = $this->license_id;
         } else {
-            $log->item_type = static::class;
+            $log->item_type = self::normalizeLoggableClass($this);
             $log->item_id = $this->id;
         }
 
@@ -253,7 +575,7 @@ trait Loggable
         }
 
         // Companyable children (like Maintenance) inherit company visibility from parents.
-        if ($this instanceof ICompanyableChild) {
+        if ($this instanceof CompanyableChild) {
             foreach ((array) $this->getCompanyableParents() as $parentRelation) {
                 $parent = $this->{$parentRelation} ?? null;
 
@@ -270,83 +592,15 @@ trait Loggable
      * @author Daniel Meltzer <dmeltzer.devel@gmail.com>
      *
      * @since  [v3.4]
-     *
-     * @return Actionlog
      */
-    public function logCheckin($target, $note, $action_date = null, $originalValues = [])
+    public function logCheckin(?Model $target, ?string $note, mixed $action_date = null): Actionlog
     {
-        $log = new Actionlog;
-
-        $fields_array = [];
-
-        if ($target != null) {
-            $log->target_type = get_class($target);
-            $log->target_id = $target->id;
-
-        }
-
-        if (static::class == LicenseSeat::class) {
-            $log->item_type = License::class;
-            $log->item_id = $this->license_id;
-        } else {
-            $log->item_type = static::class;
-            $log->item_id = $this->id;
-
-            if (static::class == Asset::class) {
-                if ($asset = Asset::find($log->item_id)) {
-                    $asset->increment('checkin_counter', 1);
-
-                    // add the custom fields that were changed
-                    if ($asset->model->fieldset) {
-                        $fields_array = [];
-                        foreach ($asset->model->fieldset->fields as $field) {
-                            if ($field->display_checkin == 1) {
-                                $fields_array[$field->db_column] = $asset->{$field->db_column};
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        $log->location_id = null;
-        $log->note = $note;
-        $log->action_date = $action_date;
-        $log->company_id = $this->resolveLoggableCompanyId();
-
-        if (! $action_date) {
-            $log->action_date = date('Y-m-d H:i:s');
-        }
-
-        if (auth()->user()) {
-            $log->created_by = auth()->id();
-        }
-
-        $changed = [];
-
-        $array_to_flip = array_keys($fields_array);
-        $array_to_flip = array_merge($array_to_flip, ['name', 'status_id', 'location_id', 'expected_checkin', 'requestable']);
-
-        $originalValues = array_intersect_key($originalValues, array_flip($array_to_flip));
-
-        foreach ($originalValues as $key => $value) {
-
-            if ($key == 'action_date' && $value != $action_date) {
-                $changed[$key]['old'] = $value;
-                $changed[$key]['new'] = is_string($action_date) ? $action_date : $action_date->format('Y-m-d H:i:s');
-            } elseif ($value != $this->getAttributes()[$key]) {
-                $changed[$key]['old'] = $value;
-                $changed[$key]['new'] = $this->getAttributes()[$key];
-            }
-        }
-
-        if (! empty($changed)) {
-            $log->log_meta = json_encode($changed);
-        }
-
-        $log->logaction('checkin from');
-
-        return $log;
+        return $this->runTransitionalLogAction(ActionType::CheckinFrom, function (self $item) use ($target, $note, $action_date): void {
+            $item->setLogTarget($target);
+            $item->setLogNote($note);
+            $item->setLogLocation(null);
+            $item->setLogActionDate($action_date);
+        });
     }
 
     /**
@@ -376,62 +630,37 @@ trait Loggable
         return $log;
     }
 
+    /** @return array<string, mixed> */
+    protected function customFieldValuesForLog(?Model $item, string $filter): array
+    {
+        if (! ($item instanceof HasCustomFields)) {
+            return [];
+        }
+
+        $values = [];
+        $attributes = $item->getAttributes();
+        foreach ($item->custom_fieldset->fields ?? [] as $field) {
+            if ($field->{$filter}) {
+                $values[$field->db_column] = $attributes[$field->db_column] ?? null;
+            }
+        }
+
+        return $values;
+    }
+
     /**
      * @author A. Gianotto <snipe@snipe.net>
      *
      * @since  [v4.0]
-     *
-     * @return Actionlog
      */
-    public function logAudit($note, $location_id, $filename = null, $originalValues = [])
+    public function logAudit(?string $note, ?int $location_id, ?string $filename = null): Actionlog
     {
-
-        $log = new Actionlog;
-
-        $fields_array = [];
-        if (static::class == Asset::class && $this->model && $this->model->fieldset) {
-            foreach ($this->model->fieldset->fields as $field) {
-                if ($field->display_audit == 1) {
-                    $fields_array[$field->db_column] = $this->{$field->db_column};
-                }
-            }
-        }
-
-        $changed = [];
-
-        unset($originalValues['updated_at'], $originalValues['last_audit_date']);
-        foreach ($originalValues as $key => $value) {
-
-            if ($value != $this->getAttributes()[$key]) {
-                $changed[$key]['old'] = $value;
-                $changed[$key]['new'] = $this->getAttributes()[$key];
-            }
-        }
-
-        if (! empty($fields_array)) {
-            $changed['_audit_snapshot'] = $fields_array;
-        }
-
-        if (! empty($changed)) {
-            $log->log_meta = json_encode($changed);
-        }
-
         $location = Location::find($location_id);
-        if (static::class == LicenseSeat::class) {
-            $log->item_type = License::class;
-            $log->item_id = $this->license_id;
-        } else {
-            $log->item_type = static::class;
-            $log->item_id = $this->id;
-        }
-        $log->location_id = ($location_id) ? $location_id : null;
-        $log->note = $note;
-        $log->created_by = auth()->id();
-        $log->filename = $filename;
-        $log->action_date = date('Y-m-d H:i:s');
-        // Explicitly stamp company_id from the item being audited so FMCS scoping works correctly.
-        $log->company_id = $this->resolveLoggableCompanyId();
-        $log->logaction('audit');
+        $log = $this->runTransitionalLogAction(ActionType::Audit, function ($item) use ($note, $location, $filename) {
+            $item->setLogLocation($location);
+            $item->setLogNote($note);
+            $item->setLogFilename($filename);
+        });
 
         $params = [
             'item' => $log->item,
@@ -441,52 +670,54 @@ trait Loggable
             'note' => $note,
         ];
 
+        // TODO - this is weird. We should probably *not* do this here.
         if (Setting::getSettings()->webhook_selected === 'microsoft' && Str::contains(Setting::getSettings()->webhook_endpoint, 'workflows')) {
 
             $endpoint = Setting::getSettings()->webhook_endpoint;
+            DB::afterCommit(function () use ($params, $endpoint) {
+                try {
+                    $message = AuditNotification::toMicrosoftTeams($params);
+                    $notification = new TeamsNotification($endpoint);
+                    $notification->success()->sendMessage($message[0], $message[1]);
 
-            try {
-                $message = AuditNotification::toMicrosoftTeams($params);
-                $notification = new TeamsNotification($endpoint);
-                $notification->success()->sendMessage($message[0], $message[1]);
+                } catch (ConnectException $e) {
+                    Log::warning('Teams webhook connection failed', [
+                        'endpoint' => $endpoint,
+                        'error' => $e->getMessage(),
+                    ]);
 
-            } catch (ConnectException $e) {
-                Log::warning('Teams webhook connection failed', [
-                    'endpoint' => $endpoint,
-                    'error' => $e->getMessage(),
-                ]);
+                } catch (ServerException $e) {
 
-            } catch (ServerException $e) {
+                    Log::warning('Teams webhook server error', [
+                        'endpoint' => $endpoint,
+                        'status' => $e->getResponse()?->getStatusCode(),
+                        'error' => $e->getMessage(),
+                    ]);
 
-                Log::warning('Teams webhook server error', [
-                    'endpoint' => $endpoint,
-                    'status' => $e->getResponse()?->getStatusCode(),
-                    'error' => $e->getMessage(),
-                ]);
+                } catch (ClientException $e) {
 
-            } catch (ClientException $e) {
+                    Log::warning('Teams webhook client error', [
+                        'endpoint' => $endpoint,
+                        'status' => $e->getResponse()?->getStatusCode(),
+                        'error' => $e->getMessage(),
+                    ]);
+                } catch (RequestException $e) {
 
-                Log::warning('Teams webhook client error', [
-                    'endpoint' => $endpoint,
-                    'status' => $e->getResponse()?->getStatusCode(),
-                    'error' => $e->getMessage(),
-                ]);
-            } catch (RequestException $e) {
-
-                Log::warning('Teams webhook request failure', [
-                    'endpoint' => $endpoint,
-                    'error' => $e->getMessage(),
-                ]);
-            } catch (Throwable $e) {
-                Log::warning('Teams webhook failed unexpectedly', [
-                    'endpoint' => $endpoint,
-                    'exception' => get_class($e),
-                    'error' => $e->getMessage(),
-                ]);
-            }
+                    Log::warning('Teams webhook request failure', [
+                        'endpoint' => $endpoint,
+                        'error' => $e->getMessage(),
+                    ]);
+                } catch (Throwable $e) {
+                    Log::warning('Teams webhook failed unexpectedly', [
+                        'endpoint' => $endpoint,
+                        'exception' => get_class($e),
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            });
         } else {
             try {
-                Setting::getSettings()->notify(new AuditNotification($params));
+                Setting::getSettings()->notify((new AuditNotification($params))->afterCommit());
             } catch (Throwable $e) {
                 Log::warning('Audit webhook notification failed', [
                     'endpoint' => Setting::getSettings()->webhook_endpoint,
@@ -496,38 +727,6 @@ trait Loggable
                 ]);
             }
         }
-
-        return $log;
-    }
-
-    /**
-     * @author Daniel Meltzer <dmeltzer.devel@gmail.com>
-     *
-     * @since  [v3.5]
-     *
-     * @return Actionlog
-     */
-    public function logCreate($note = null)
-    {
-        $created_by = -1;
-        if (auth()->user()) {
-            $created_by = auth()->id();
-        }
-        $log = new Actionlog;
-        if (static::class == LicenseSeat::class) {
-            $log->item_type = License::class;
-            $log->item_id = $this->license_id;
-        } else {
-            $log->item_type = static::class;
-            $log->item_id = $this->id;
-        }
-        $log->location_id = null;
-        $log->action_date = date('Y-m-d H:i:s');
-        $log->note = $note;
-        $log->created_by = $created_by;
-        $log->company_id = $this->resolveLoggableCompanyId();
-        $log->logaction('create');
-        $log->save();
 
         return $log;
     }
@@ -546,14 +745,14 @@ trait Loggable
             $log->item_type = License::class;
             $log->item_id = $this->license_id;
         } else {
-            $log->item_type = static::class;
+            $log->item_type = self::normalizeLoggableClass($this);
             $log->item_id = $this->id;
         }
         $log->created_by = auth()->id();
         $log->note = $note;
         $log->target_id = null;
         $log->company_id = $this->resolveLoggableCompanyId();
-        $log->created_at = date('Y-m-d H:i:s');
+        $log->created_at = now();
         $log->action_date = date('Y-m-d H:i:s');
         $log->filename = $filename;
         $log->logaction('uploaded');
@@ -578,5 +777,235 @@ trait Loggable
             ->where('accept_signature', '!=', null)
             ->sortByDesc('created_at')
             ->first();
+    }
+
+    protected function resetLogHelpers(): void
+    {
+        $this->order_item = null;
+        $this->action_type = null;
+        $this->log_note = null;
+        $this->log_location = null;
+        $this->log_quantity = null;
+        $this->log_target = null;
+        $this->log_filename = null;
+        $this->log_action_date = null;
+    }
+
+    protected function validateLogTarget(): void
+    {
+        $target = $this->log_target;
+        if ($this->action_type === ActionType::Checkout && ($target === null || $target->getKey() === null)) {
+            throw new MissingLogTarget('All checkout logs require a persisted target.');
+        }
+    }
+
+    /** Select the action that the next save will log. */
+    public function setLogActionType(ActionType $actionType): self
+    {
+        $currentAction = $this->action_type;
+        if ($currentAction !== null && $currentAction !== ActionType::Update && $currentAction !== $actionType) {
+            throw new \LogicException("Cannot perform {$actionType->name}; {$currentAction->name} is already pending.");
+        }
+
+        $this->action_type = $actionType;
+
+        return $this;
+    }
+
+    public function setLogTarget(?Model $logTarget): self
+    {
+        $this->log_target = $logTarget;
+
+        return $this;
+    }
+
+    public function setLogNote(?string $note): self
+    {
+        $this->log_note = $note;
+
+        return $this;
+    }
+
+    public function setLogQuantity(?int $qty): self
+    {
+        $this->log_quantity = $qty;
+
+        return $this;
+    }
+
+    public function setLogFilename(?string $filename): self
+    {
+        $this->log_filename = $filename;
+
+        return $this;
+    }
+
+    public function setLogLocation(?Location $location): self
+    {
+        $this->log_location = $location;
+
+        return $this;
+    }
+
+    public function setLogActionDate(mixed $actionDate): self
+    {
+        $this->log_action_date = $actionDate;
+
+        return $this;
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @return array<string, mixed>
+     */
+    protected function customizeLogMetadata(ActionType $action, array $metadata): array
+    {
+        $method = 'customize'.$action->name.'Metadata';
+
+        return method_exists($this, $method) ? $this->{$method}($metadata) : $metadata;
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @return array<string, mixed>
+     */
+    protected function customizeAuditMetadata(array $metadata): array
+    {
+        unset($metadata['last_audit_date']);
+        $snapshot = $this->customFieldValuesForLog($this, 'display_audit');
+        if ($snapshot !== []) {
+            $metadata['_audit_snapshot'] = $snapshot;
+        }
+
+        return $metadata;
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @return array<string, mixed>
+     */
+    protected function customizeCheckoutMetadata(array $metadata): array
+    {
+        return $this->filterCheckoutMetadata($metadata, 'display_checkout');
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @return array<string, mixed>
+     */
+    protected function customizeCheckinFromMetadata(array $metadata): array
+    {
+        return $this->filterCheckoutMetadata($metadata, 'display_checkin');
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @return array<string, mixed>
+     */
+    protected function filterCheckoutMetadata(array $metadata, string $customFieldFilter): array
+    {
+        $fields = array_merge(
+            ['name', 'status_id', 'location_id', 'expected_checkin', 'requestable'],
+            array_keys($this->customFieldValuesForLog($this, $customFieldFilter)),
+        );
+
+        $metadata = array_intersect_key($metadata, array_flip($fields));
+        if ($this instanceof Asset && $this->log_action_date) {
+            $actionDate = $this->fromDateTime($this->log_action_date);
+            if (substr($actionDate, 0, 10) !== date('Y-m-d')) {
+                $metadata['action_date'] = ['old' => date('Y-m-d H:i:s'), 'new' => $actionDate];
+            }
+        }
+
+        return $metadata;
+    }
+
+    /** Return the checkout log produced by this instance's latest save. */
+    public function getCheckoutLog(): ?Actionlog
+    {
+        $log = $this->currentActionLog;
+
+        return $log !== null && in_array($log->action_type, [ActionType::Checkout, ActionType::Checkout->value], true)
+            ? $log
+            : null;
+    }
+
+    protected function savePendingLog(): bool
+    {
+        if ($this->isDirty()) {
+            return $this->save();
+        }
+
+        $this->log_lifecycle_events();
+
+        return true;
+    }
+
+    /**
+     * @param  callable(self): void  $configure
+     */
+    protected function runTransitionalLogAction(ActionType $actionType, callable $configure): Actionlog
+    {
+        if ($this->getConnection()->transactionLevel() === 0) {
+            $saved = $this;
+            $log = $this->logAndSave($actionType, static function (self $item) use ($configure, &$saved): void {
+                $saved = $item;
+                $configure($item);
+            });
+            $this->setRawAttributes($saved->getAttributes(), true);
+            $this->currentActionLog = $log;
+            $this->resetLogHelpers();
+
+            return $log;
+        }
+
+        $this->setLogActionType($actionType);
+        try {
+            $configure($this);
+            if (! $this->savePendingLog()) {
+                throw new \RuntimeException('Could not save the model.');
+            }
+            if ($this->currentActionLog === null) {
+                throw new \RuntimeException('No action log was created.');
+            }
+
+            return $this->currentActionLog;
+        } catch (Throwable $exception) {
+            $this->currentActionLog = null;
+            $this->resetLogHelpers();
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * Run the callback on a freshly locked model, then save it and its log in
+     * the same transaction. Configure log fields and leave saving to this method.
+     * The original instance is not refreshed. An action that produces no log throws.
+     *
+     * @param  callable(self): void  $callback
+     */
+    public function logAndSave(ActionType $actionType, callable $callback): Actionlog
+    {
+        $currentAction = $this->action_type;
+        if ($currentAction !== null && $currentAction !== ActionType::Update && $currentAction !== $actionType) {
+            throw new \LogicException("Cannot perform {$actionType->name}; {$currentAction->name} is already pending.");
+        }
+        $dirty = $this->getDirty();
+
+        return $this->getConnection()->transaction(function () use ($actionType, $callback, $dirty): Actionlog {
+            $locked = static::whereKey($this->getKey())->lockForUpdate()->firstOrFail();
+            $locked->setRawAttributes(array_replace($locked->getAttributes(), $dirty));
+            $locked->setLogActionType($actionType);
+            $callback($locked);
+            if (! $locked->savePendingLog()) {
+                throw new \RuntimeException('Could not save the model.');
+            }
+            if ($locked->currentActionLog === null) {
+                throw new \RuntimeException('No action log was created.');
+            }
+
+            return $locked->currentActionLog;
+        });
     }
 }

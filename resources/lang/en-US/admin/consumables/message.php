@@ -30,6 +30,11 @@ return [
         'unavailable' => 'There are not enough consumables for this checkout. Requested: :requested, remaining: :remaining.',
     ],
 
+    'return_to_stock' => [
+        'success' => 'One unit was returned to stock.',
+        'unavailable' => 'This unit cannot be returned to stock.',
+    ],
+
     'consumed' => [
         'success' => 'Distribution marked as consumed.',
         'bulk_success' => ':count distribution was marked as consumed.|:count distributions were marked as consumed.',
@@ -54,6 +59,7 @@ return [
         'no_action_selected' => 'Please pick an action from the dropdown.',
         'no_fields_updated' => 'No fields were changed, so nothing was updated.',
         'skipped_unauthorized' => ':count consumable(s) were skipped because you do not have permission to update them.',
+        'consumed_appended' => ':count outstanding distribution was marked consumed.|:count outstanding distributions were marked consumed.',
 
         'update' => [
             'success' => ':count consumable was updated.|:count consumables were updated.',

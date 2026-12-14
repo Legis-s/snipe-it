@@ -15,6 +15,85 @@ use Tests\TestCase;
 
 class ConsumableCheckoutTest extends TestCase
 {
+    public function test_web_checkout_can_be_returned_per_unit_without_double_counting_stock(): void
+    {
+        $actor = User::factory()->superuser()->create();
+        $recipient = User::factory()->create();
+        $consumable = Consumable::factory()->requiringAcceptance()->create([
+            'qty' => 10,
+            'auto_consume_on_checkout' => false,
+        ]);
+        $this->actingAs($actor);
+        $this->assertTrue($consumable->checkOut(User::factory()->create(), 2));
+        $ledgerQuantity = $consumable->locationAssignments()->sum('quantity');
+
+        $this->post(route('consumables.checkout.store', $consumable), [
+            'assigned_user' => $recipient->id,
+            'checkout_qty' => 3,
+        ])->assertSessionHas('success');
+
+        $this->assertSame(5, $consumable->fresh()->numRemaining());
+        [$returned, $consumed, $outstanding] = $consumable->outstandingAssignments()->orderBy('id')->get()->all();
+        $olderAcceptance = CheckoutAcceptance::where('checkoutable_id', $consumable->id)
+            ->where('checkoutable_type', Consumable::class)->where('assigned_to_id', $recipient->id)->firstOrFail();
+        $this->assertEquals(3, $olderAcceptance->qty);
+
+        $this->post(route('consumables.consume', [$consumable, $consumed]))->assertSessionHas('success');
+        $this->assertSame(5, $consumable->fresh()->numRemaining());
+
+        $returnUrl = route('consumables.return', [$consumable, $returned]);
+        $this->post($returnUrl)->assertRedirect(route('consumables.show', $consumable))->assertSessionHas('success');
+        $this->post($returnUrl)->assertNotFound();
+        $this->post(route('consumables.return', [$consumable, $consumed]))->assertSessionHas('error');
+
+        $fresh = $consumable->fresh();
+        $this->assertSame(6, $fresh->numRemaining());
+        $this->assertSame(4, $fresh->numCheckedOut());
+        $this->assertSame(3, $fresh->numOutstanding());
+        $this->assertSame(1, $fresh->numConsumed());
+        $this->assertSame($ledgerQuantity, $fresh->locationAssignments()->sum('quantity'));
+        $this->assertNotNull($consumed->fresh()->consumed_at);
+        $this->assertNull($outstanding->fresh()->consumed_at);
+        $this->assertModelMissing($returned);
+        $this->assertEquals(2, $olderAcceptance->fresh()->qty);
+        $this->assertSame(1, Actionlog::query()->where([
+            'item_type' => Consumable::class,
+            'item_id' => $consumable->id,
+            'action_type' => 'checkin from',
+            'created_by' => $actor->id,
+            'target_id' => $recipient->id,
+            'quantity' => 1,
+        ])->count());
+
+        $this->get(route('consumables.show', $consumable))
+            ->assertOk()
+            ->assertSee('CONSUMABLE_ID', false)
+            ->assertSee('Return to stock', false);
+
+        $this->actingAsForApi($actor)->getJson(route('api.consumables.index'))
+            ->assertOk()
+            ->assertJsonPath('rows.0.remaining', 6)
+            ->assertJsonPath('rows.0.checked_out', 4)
+            ->assertJsonPath('rows.0.consumed', 1);
+    }
+
+    public function test_return_requires_checkout_permission_and_the_matching_consumable(): void
+    {
+        $consumable = Consumable::factory()->checkedOutToUser()->create();
+        $assignment = $consumable->outstandingAssignments()->firstOrFail();
+        $other = Consumable::factory()->create();
+
+        $this->actingAs(User::factory()->viewConsumables()->create())
+            ->post(route('consumables.return', [$consumable, $assignment]))
+            ->assertForbidden();
+
+        $this->actingAs(User::factory()->superuser()->create())
+            ->post(route('consumables.return', [$other, $assignment]))
+            ->assertNotFound();
+
+        $this->assertModelExists($assignment);
+    }
+
     public function test_checkout_to_deal_records_sale_and_prevents_over_allocation(): void
     {
         $consumable = Consumable::factory()->create(['qty' => 5]);
@@ -101,9 +180,9 @@ class ConsumableCheckoutTest extends TestCase
                 'assigned_user' => $user->id,
             ]);
 
-        $this->assertDatabaseHas('consumables_locations', [
-            'consumable_id' => $consumable->id, 'assigned_to' => $user->id,
-            'assigned_type' => User::class, 'quantity' => 1, 'type' => 'issued',
+        $this->assertDatabaseHas('consumables_users', [
+            'consumable_id' => $consumable->id,
+            'assigned_to' => $user->id,
         ]);
         $this->assertHasTheseActionLogs($consumable, ['create', 'checkout']);
     }
@@ -298,6 +377,54 @@ class ConsumableCheckoutTest extends TestCase
             ]);
 
         $response->assertSessionHas('sign_in_place', true);
+    }
+
+    public function test_checkout_stamps_consumed_at_when_auto_consume_flag_is_on()
+    {
+        $consumable = Consumable::factory()->create([
+            'qty' => 5,
+            'auto_consume_on_checkout' => true,
+        ]);
+        $user = User::factory()->create();
+
+        $this->actingAs(User::factory()->checkoutConsumables()->create())
+            ->post(route('consumables.checkout.store', $consumable), [
+                'assigned_user' => $user->id,
+                'checkout_qty' => 2,
+            ]);
+
+        $pivots = \Illuminate\Support\Facades\DB::table('consumables_users')
+            ->where('consumable_id', $consumable->id)
+            ->get();
+
+        $this->assertCount(2, $pivots);
+        foreach ($pivots as $pivot) {
+            $this->assertNotNull($pivot->consumed_at, 'consumed_at should be stamped at checkout when auto_consume_on_checkout is true');
+        }
+    }
+
+    public function test_checkout_leaves_consumed_at_null_when_auto_consume_flag_is_off()
+    {
+        $consumable = Consumable::factory()->create([
+            'qty' => 5,
+            'auto_consume_on_checkout' => false,
+        ]);
+        $user = User::factory()->create();
+
+        $this->actingAs(User::factory()->checkoutConsumables()->create())
+            ->post(route('consumables.checkout.store', $consumable), [
+                'assigned_user' => $user->id,
+                'checkout_qty' => 2,
+            ]);
+
+        $pivots = \Illuminate\Support\Facades\DB::table('consumables_users')
+            ->where('consumable_id', $consumable->id)
+            ->get();
+
+        $this->assertCount(2, $pivots);
+        foreach ($pivots as $pivot) {
+            $this->assertNull($pivot->consumed_at, 'consumed_at should stay null at checkout when auto_consume_on_checkout is false');
+        }
     }
 
     public function test_cannot_check_out_more_than_physically_remain_when_units_are_held_outside_viewers_company()

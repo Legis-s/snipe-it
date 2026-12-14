@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Enums\ActionType;
 use App\Exceptions\MissingLogTarget;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
@@ -9,7 +10,6 @@ use App\Http\Transformers\LicenseSeatsTransformer;
 use App\Models\Asset;
 use App\Models\License;
 use App\Models\LicenseSeat;
-use App\Models\Setting;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -89,6 +89,11 @@ class LicenseSeatsController extends Controller
     {
 
         $this->authorize('view', License::class);
+
+        // Load the owning License through CompanyableScope first
+        if (!License::find($licenseId)) {
+            return response()->json(Helper::formatStandardApiResponse('error', null, 'Seat ID or license not found or the seat does not belong to this license'));
+        }
 
         if ($licenseSeat = LicenseSeat::where('license_id', $licenseId)->find($seatId)) {
             return (new LicenseSeatsTransformer)->transformLicenseSeat($licenseSeat);
@@ -173,7 +178,7 @@ class LicenseSeatsController extends Controller
                         return;
                     }
 
-                    if ((Setting::getSettings()->full_multiple_companies_support == '1') && (! $targetUser->companies()->where('companies.id', $license->company_id)->exists())) {
+                    if (! $license->canCheckoutTo($targetUser)) {
                         $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, trans('general.error_user_company')));
 
                         return;
@@ -191,7 +196,7 @@ class LicenseSeatsController extends Controller
                         return;
                     }
 
-                    if ((Setting::getSettings()->full_multiple_companies_support == '1') && ($license->company_id !== $targetAsset->company_id)) {
+                    if (! $license->canCheckoutTo($targetAsset)) {
                         $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, trans('general.error_user_company')));
 
                         return;
@@ -252,28 +257,26 @@ class LicenseSeatsController extends Controller
                     }
                 }
 
-                if (! $licenseSeat->save()) {
-                    $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, $licenseSeat->getErrors()));
-
-                    return;
-                }
-
                 if ($assignmentTouched) {
                     if ($is_checkin) {
                         if (! $licenseSeat->license->reassignable) {
                             $licenseSeat->unreassignable_seat = true;
-
-                            if (! $licenseSeat->save()) {
-                                $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, $licenseSeat->getErrors()));
-
-                                return;
-                            }
                         }
-
-                        $licenseSeat->logCheckin($target, $licenseSeat->notes);
+                        $licenseSeat->setLogActionType(ActionType::CheckinFrom);
+                        $licenseSeat->setLogTarget($target);
+                        $licenseSeat->setLogNote($licenseSeat->notes);
                     } else {
-                        $licenseSeat->logCheckout($request->input('notes'), $target);
+                        $licenseSeat->setLogActionType(ActionType::Checkout);
+                        $licenseSeat->setLogTarget($target);
+                        $licenseSeat->setLogNote($request->input('notes'));
+                        $licenseSeat->setLogQuantity(1);
                     }
+                }
+
+                if (! $licenseSeat->save()) {
+                    $errorResponse = response()->json(Helper::formatStandardApiResponse('error', null, $licenseSeat->getErrors()));
+
+                    return;
                 }
 
                 $updatedSeat = $licenseSeat;

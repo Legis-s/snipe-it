@@ -25,12 +25,11 @@ class Kernel extends ConsoleKernel
         $schedule->command('backup:clean')->daily();
         $schedule->command('auth:clear-resets')->everyFifteenMinutes();
         $schedule->command('saml:clear_expired_nonces')->weekly();
-        if (app()->environment('production')) {
+if (app()->environment('production')) {
             $schedule->command('snipeit:sync-bitrix-purchases')->everyFiveMinutes()->withoutOverlapping()->appendOutputTo(storage_path('logs/sync-bitrix.log'));
             $schedule->command('snipeit:sync-bitrix')->everyFiveMinutes()->appendOutputTo(storage_path('logs/sync-bitrix.log'));
             $schedule->command('snipeit:sync-devices')->everyTwoHours()->appendOutputTo(storage_path('logs/sync-mdm.log'));
         }
-
         $schedule->command('snipeit:pull-inventory')
             ->daily()
             ->withoutOverlapping();
@@ -40,6 +39,12 @@ class Kernel extends ConsoleKernel
         // adapter's pull runs long.
         $schedule->command('snipeit:push-inventory')
             ->dailyAt('03:00')
+            ->withoutOverlapping();
+
+        // Deletes pending / rejected MCP OAuth clients older than 30
+        // days
+        $schedule->command('snipeit:prune-pending-oauth-clients')
+            ->dailyAt('03:15')
             ->withoutOverlapping();
     }
 

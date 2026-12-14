@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'allocation_ledger' => 'История распределения',
     'exclude_deleted' => 'Исключить удалённые расходные материалы',
     'include_deleted' => 'Включить удалённые расходные материалы',
     'only_deleted' => 'Только удалённые расходные материалы',
@@ -15,6 +16,7 @@ return [
     'exclude_deleted' => 'Exclude Deleted Consumables',
     'include_deleted' => 'Include Deleted Consumables',
     'only_deleted' => 'Only Deleted Consumables',
+    'return_to_stock' => 'Вернуть на склад',
     'mark_consumed' => 'Mark as consumed',
     'bulk_consume' => 'Mark selected as consumed',
     'bulk_consume_warn' => 'You are about to mark :count distribution as consumed.|You are about to mark :count distributions as consumed.',

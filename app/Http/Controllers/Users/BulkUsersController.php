@@ -2,18 +2,18 @@
 
 namespace App\Http\Controllers\Users;
 
+use App\Enums\ActionType;
 use App\Events\UserMerged;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
 use App\Models\Accessory;
 use App\Models\AccessoryCheckout;
-use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\CheckoutAcceptance;
 use App\Models\Company;
 use App\Models\Component;
 use App\Models\Consumable;
-use App\Models\ConsumableAssignment;
+use App\Models\ConsumableUserAssignment;
 use App\Models\Group;
 use App\Models\License;
 use App\Models\LicenseSeat;
@@ -96,7 +96,10 @@ class BulkUsersController extends Controller
                     return redirect()->back()->with('error', trans('general.not_enough_users_selected', ['count' => 2]));
                 }
 
-                // bulk password reset, just do the thing
+                // bulk password reset, just do the thing. The class-level
+                // `view` gate above is deliberate for this branch: sending
+                // a reset link does not mutate the user record, the target
+                // must click their own link to actually reset.
             } elseif ($request->input('bulk_actions') == 'bulkpasswordreset') {
                 foreach ($users as $user) {
                     if (($user->activated == '1') && ($user->email != '') && ($user->ldap_import != '1')) {
@@ -162,6 +165,18 @@ class BulkUsersController extends Controller
         if ((! $request->filled('ids')) || $request->input('ids') <= 0) {
             return redirect()->back()->with('error', trans('general.no_users_selected'));
         }
+
+        // Fail-fast FMCS scope check on the three cross-tenant FKs the
+        // bulk form accepts.
+        $bulkFmcsValidator = \Validator::make($request->all(), [
+            'manager_id' => 'nullable|integer|exists:users,id|fmcs_manager',
+            'department_id' => 'nullable|integer|exists:departments,id|fmcs_department',
+            'location_id' => 'nullable|integer|exists:locations,id|fmcs_location',
+        ]);
+        if ($bulkFmcsValidator->fails()) {
+            return redirect()->back()->withInput()->withErrors($bulkFmcsValidator);
+        }
+
         $user_raw_array = $request->input('ids');
 
         // Remove the user from any updates.
@@ -305,8 +320,8 @@ class BulkUsersController extends Controller
                 ->with('error', trans('admin/users/general.cannot_make_floater'));
         }
 
-        // Save per-user so UserObserver::updating() fires and all field changes are written
-        // to the Activity Report. A mass update() bypasses model observers entirely.
+        // Save per-user so Loggable writes field changes to the Activity Report.
+        // A mass update() bypasses model lifecycle events entirely.
         foreach ($users as $user) {
             $canEditAuth = auth()->user()->can('canEditAuthFields', $user) && auth()->user()->can('editableOnDemo');
             $userUpdate = $this->update_array;
@@ -412,14 +427,15 @@ class BulkUsersController extends Controller
 
         $user_raw_array = request('ids');
 
-        if (($key = array_search(auth()->id(), $user_raw_array)) !== false) {
+        $key = array_search(auth()->id(), $user_raw_array);
+        if ($key !== false) {
             unset($user_raw_array[$key]);
         }
 
         $users = User::whereIn('id', $user_raw_array)->get();
         $assets = Asset::whereIn('assigned_to', $user_raw_array)->where('assigned_type', User::class)->get();
         $accessoryUserRows = DB::table('accessories_checkout')->where('assigned_type', User::class)->whereIn('assigned_to', $user_raw_array)->get();
-        $licenses = DB::table('license_seats')->whereIn('assigned_to', $user_raw_array)->get();
+        $licenseSeats = LicenseSeat::whereIn('assigned_to', $user_raw_array)->get();
         $consumableUserRows = DB::table('consumables_users')->whereIn('assigned_to', $user_raw_array)->get();
 
         if ((($assets->count() > 0) && ((! $request->filled('status_id')) || ($request->input('status_id') == '')))) {
@@ -433,7 +449,7 @@ class BulkUsersController extends Controller
             }
         }
 
-        $licenseModels = License::whereIn('id', $licenses->pluck('license_id')->unique())->get();
+        $licenseModels = License::whereIn('id', $licenseSeats->pluck('license_id')->unique())->get();
         foreach ($licenseModels as $license) {
             if (auth()->user()->cannot('checkin', $license)) {
                 return redirect()->route('users.index')->with('error', trans('general.insufficient_permissions'));
@@ -449,25 +465,25 @@ class BulkUsersController extends Controller
 
         // Company-scoped consumable set: the CompanyableTrait's global
         // scope filters this to consumables the caller can actually
-        // see. Used to fence the ConsumableAssignment delete below to
+        // see. Used to fence the ConsumableUserAssignment delete below to
         // the caller's tenant, closing the FMCS bypass reported in
         // GHSA-m647-5cjf-gf92 while leaving the existing permission
         // model (editUsers alone can bulk-remove consumable pivots)
         // intact for same-company operations.
         $scopedConsumableIds = Consumable::whereIn('id', $consumableUserRows->pluck('consumable_id')->unique())->pluck('id');
 
-        // Filter the raw pivot rows down to the scoped-parent id sets
+        // Filter the checkouts down to the scoped-parent id sets
         // computed above.
         $scopedAccessoryUserRows = $accessoryUserRows->whereIn('accessory_id', $accessoryModels->pluck('id'));
-        $scopedLicenseSeats = $licenses->whereIn('license_id', $licenseModels->pluck('id'));
+        $scopedLicenseSeats = $licenseSeats->whereIn('license_id', $licenseModels->pluck('id'));
 
         if ($request->input('delete_user') == '1' && $users->isNotEmpty() && auth()->user()->cannot('delete', User::class)) {
             return redirect()->route('users.index')->with('error', trans('general.insufficient_permissions'));
         }
 
-        $this->logItemCheckinAndDelete($assets, Asset::class);
+        $this->logItemCheckinAndDelete($assets);
         $this->logAccessoriesCheckin($scopedAccessoryUserRows);
-        $this->logItemCheckinAndDelete($scopedLicenseSeats, License::class);
+        $this->logItemCheckinAndDelete($scopedLicenseSeats);
 
         Asset::whereIn('id', $assets->pluck('id'))->update([
             'status_id' => e(request('status_id')),
@@ -481,7 +497,7 @@ class BulkUsersController extends Controller
         $scopedConsumableRowIds = $consumableUserRows
             ->whereIn('consumable_id', $scopedConsumableIds)
             ->pluck('id');
-        ConsumableAssignment::whereIn('id', $scopedConsumableRowIds)->delete();
+        ConsumableUserAssignment::whereIn('id', $scopedConsumableRowIds)->delete();
 
         // Delete only the pivot rows we already permission-checked and
         // audit-logged.
@@ -491,7 +507,7 @@ class BulkUsersController extends Controller
         $scopedAcceptanceIds = CheckoutAcceptance::pending()
             ->whereIn('assigned_to_id', $user_raw_array)
             ->get(['id', 'checkoutable_type', 'checkoutable_id'])
-            ->filter(fn($acceptance) => match ($acceptance->checkoutable_type) {
+            ->filter(fn ($acceptance) => match ($acceptance->checkoutable_type) {
                 Asset::class => $assets->pluck('id')->contains($acceptance->checkoutable_id),
                 Accessory::class => $scopedAccessoryUserRows->pluck('accessory_id')->contains($acceptance->checkoutable_id),
                 LicenseSeat::class => $scopedLicenseSeats->pluck('id')->contains($acceptance->checkoutable_id),
@@ -524,44 +540,26 @@ class BulkUsersController extends Controller
     /**
      * Generate an action log entry for each of a group of items.
      *
-     * @param  $itemType  string name of items being passed.
+     * @param  Collection<int, Asset|LicenseSeat>  $items
      */
-    protected function logItemCheckinAndDelete($items, $itemType)
+    protected function logItemCheckinAndDelete(Collection $items): void
     {
         foreach ($items as $item) {
-            $item_id = $item->id;
-            $logAction = new Actionlog;
-
-            if ($itemType == License::class) {
-                $item_id = $item->license_id;
-            }
-
-            $logAction->item_id = $item_id;
-            // We can't rely on get_class here because the licenses/accessories fetched above are not eloquent models, but simply arrays.
-            $logAction->item_type = $itemType;
-            $logAction->target_id = $item->assigned_to;
-            $logAction->target_type = User::class;
-            $logAction->created_by = auth()->id();
-            $logAction->action_date = now();
-            $logAction->created_at = now();
-            $logAction->note = 'Bulk checkin items on user bulk edit/delete';
-            $logAction->logaction('checkin from');
+            $target = User::withTrashed()->find($item->assigned_to);
+            $item->logAndSave(ActionType::CheckinFrom, function (Asset|LicenseSeat $logged) use ($target): void {
+                $logged->setLogTarget($target);
+                $logged->setLogNote('Bulk checkin items on user bulk edit/delete');
+            });
         }
     }
 
     private function logAccessoriesCheckin(Collection $accessoryUserRows): void
     {
         foreach ($accessoryUserRows as $accessoryUserRow) {
-            $logAction = new Actionlog;
-            $logAction->item_id = $accessoryUserRow->accessory_id;
-            $logAction->item_type = Accessory::class;
-            $logAction->target_id = $accessoryUserRow->assigned_to;
-            $logAction->target_type = User::class;
-            $logAction->created_by = auth()->id();
-            $logAction->created_at = now();
-            $logAction->action_date = now();
-            $logAction->note = 'Bulk checkin accessory on user bulk edit/delete';
-            $logAction->logaction('checkin from');
+            Accessory::find($accessoryUserRow->accessory_id)->logAndSave(ActionType::CheckinFrom, function ($accessory) use ($accessoryUserRow) {
+                $accessory->setLogTarget(User::find($accessoryUserRow->assigned_to));
+                $accessory->setLogNote('Bulk checkin accessory on user bulk edit/delete');
+            });
         }
     }
 
@@ -655,13 +653,13 @@ class BulkUsersController extends Controller
                 DB::table('company_user')
                     ->where('user_id', $user_to_merge->id)
                     ->pluck('company_id')
-                    ->map(fn($id) => (int) $id)
+                    ->map(fn ($id) => (int) $id)
                     ->all()
             );
             if (! empty($mergedCompanyIds)) {
                 $now = now();
                 DB::table('company_user')->insertOrIgnore(
-                    array_map(fn($companyId) => [
+                    array_map(fn ($companyId) => [
                         'company_id' => $companyId,
                         'user_id' => $merge_into_user->id,
                         'created_at' => $now,

@@ -2,16 +2,22 @@
 
 namespace App\Models;
 
+use App\Models\Contracts\Checkoutable;
 use App\Models\Traits\CompanyableTrait;
 use App\Models\Traits\Searchable;
 use App\Presenters\Presentable;
 use Illuminate\Database\Eloquent\Model;
 use Watson\Validating\ValidatingTrait;
 
-class ConsumableAssignment extends Model
+class ConsumableAssignment extends Model implements Checkoutable
 {
     use CompanyableTrait;
     use ValidatingTrait;
+
+    public static function allowedCheckoutTargetTypes(): array
+    {
+        return [User::class];
+    }
 
     protected $table = 'consumables_locations';
 
@@ -115,17 +121,17 @@ class ConsumableAssignment extends Model
         'assigned_type' => ['nullable', 'required_with:assigned_to', 'in:'.User::class.','.Location::class.','.Asset::class.','.Deal::class],
     ];
 
-    public function consumable()
+    public function consumable(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(Consumable::class);
     }
 
-    public function user()
+    public function user(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(User::class, 'assigned_to');
     }
 
-    public function adminuser()
+    public function adminuser(): \Illuminate\Database\Eloquent\Relations\BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by')->withTrashed();
     }

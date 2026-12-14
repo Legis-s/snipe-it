@@ -64,6 +64,11 @@ class ConsumableUserAssignment extends Model
         $query->whereNotNull('consumables_users.consumed_at');
     }
 
+    public function markConsumed(): bool
+    {
+        return static::query()->whereKey($this->getKey())->outstanding()->update(['consumed_at' => now()]) === 1;
+    }
+
     public function isConsumed(): bool
     {
         return $this->consumed_at !== null;
