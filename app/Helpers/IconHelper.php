@@ -298,7 +298,14 @@ class IconHelper
             case 'checkedout':
                 return 'fa-solid fa-box-open';
             case 'consumed':
+            case 'inventory':
                 return 'fa-solid fa-clipboard-check';
+            case 'purchases':
+                return 'fa-solid fa-shopping-basket';
+            case 'map':
+                return 'fa-solid fa-map';
+            case 'sold':
+                return 'fa-solid fa-dollar-sign';
             case 'purchase_order':
                 return 'fa-solid fa-file-invoice-dollar';
             case 'order':

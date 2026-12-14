@@ -165,7 +165,6 @@ return [
     'dashboard_low_stock_empty' => 'Нет позиций с остатком ниже порога уведомления.',
     'dashboard_low_stock_help' => 'Здесь отображаются позиции, остаток которых меньше суммы минимального количества и общего порога уведомления (сейчас :threshold), заданного в настройках уведомлений.',
     'dashboard_activity_empty' => 'Недавних действий пока нет.',
-    'calendar' => 'Calendar',
     'calendar_today' => 'Сегодня',
     'calendar_tomorrow' => 'Tomorrow',
     'calendar_event_maintenance' => 'Обслуживание',
