@@ -353,8 +353,7 @@ class ConsumableCheckoutController extends Controller
                 ->with('warning', trans('admin/consumables/message.consumed.already'));
         }
 
-        $assignment->consumed_at = now();
-        if (! $assignment->save()) {
+        if (! $assignment->markConsumed()) {
             return redirect()->route('consumables.show', $consumable)
                 ->with('error', trans('admin/consumables/message.consumed.error'));
         }
@@ -363,6 +362,48 @@ class ConsumableCheckoutController extends Controller
 
         return redirect()->route('consumables.show', $consumable)
             ->with('success', trans('admin/consumables/message.consumed.success'));
+    }
+
+    public function returnToStock(Consumable $consumable, int $assignment): RedirectResponse
+    {
+        $this->authorize('checkout', $consumable);
+
+        $returned = DB::transaction(function () use ($consumable, $assignment): bool {
+            $locked = Consumable::query()->lockForUpdate()->findOrFail($consumable->id);
+            $assignment = $locked->consumableAssignments()->lockForUpdate()->find($assignment);
+            abort_if($assignment === null, 404);
+            if ($assignment->isConsumed() || ! $assignment->delete()) {
+                return false;
+            }
+
+            $acceptance = CheckoutAcceptance::pending()
+                ->where('checkoutable_type', $locked->getMorphClass())
+                ->where('checkoutable_id', $locked->id)
+                ->where('assigned_to_id', $assignment->assigned_to)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->first();
+
+            if ($acceptance) {
+                if (($acceptance->qty ?? 1) > 1) {
+                    $acceptance->decrement('qty');
+                } else {
+                    $acceptance->delete();
+                }
+            }
+
+            $locked->logAndSave(ActionType::CheckinFrom, function (Consumable $item) use ($assignment): void {
+                $item->setLogTarget($assignment->user);
+                $item->setLogQuantity(1);
+            });
+
+            return true;
+        });
+
+        return redirect()->route('consumables.show', $consumable)->with(
+            $returned ? 'success' : 'error',
+            trans($returned ? 'admin/consumables/message.return_to_stock.success' : 'admin/consumables/message.return_to_stock.unavailable'),
+        );
     }
 
     /**
@@ -442,6 +483,7 @@ class ConsumableCheckoutController extends Controller
         // per-row audit trail. Single-row consume() still writes a
         // targeted log.
         $consumed = ConsumableUserAssignment::whereIn('id', $assignments->pluck('id'))
+            ->outstanding()
             ->update(['consumed_at' => now()]);
 
         if ($consumed > 0) {

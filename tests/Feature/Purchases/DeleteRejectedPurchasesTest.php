@@ -233,8 +233,8 @@ class DeleteRejectedPurchasesTest extends TestCase
     public function test_post_requires_csrf_token_outside_the_testing_bypass(): void
     {
         $purchase = $this->purchase();
-        $this->app->instance(\App\Http\Middleware\VerifyCsrfToken::class,
-            new class($this->app, $this->app['encrypter']) extends \App\Http\Middleware\VerifyCsrfToken
+        $this->app->instance(\Illuminate\Foundation\Http\Middleware\ValidateCsrfToken::class,
+            new class($this->app, $this->app['encrypter']) extends \Illuminate\Foundation\Http\Middleware\ValidateCsrfToken
             {
                 protected function runningUnitTests(): bool
                 {

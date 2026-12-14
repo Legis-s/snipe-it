@@ -4563,10 +4563,7 @@
         return '<span class="label label-warning">{{ trans('general.outstanding') }}</span>';
     };
 
-    // Actions column for the Assigned tab on the consumable show page.
-    // Consumed rows render an empty actions cell (available_actions.consume
-    // is false on them from the API). Outstanding rows get a Mark Consumed
-    // button.
+    // Outstanding user assignments can be consumed or returned to stock.
     window.consumablesConsumeActionFormatter = function (value, row) {
         if (!row.available_actions || !row.available_actions.consume) {
             return '';
@@ -4580,6 +4577,13 @@
             + '<x-icon type="checkmark" class="fa-fw" />'
             + '<span class="sr-only">{{ trans('admin/consumables/general.mark_consumed') }}</span>'
             + '</button>'
+            + (row.available_actions.return ? ' <button type="submit" class="btn btn-sm btn-default hidden-print"'
+                + ' formaction="' + @js(route('consumables.return', ['consumable' => 'CONSUMABLE_ID', 'assignment' => 'ASSIGNMENT_ID'], false))
+                    .replace('CONSUMABLE_ID', row.consumable_id).replace('ASSIGNMENT_ID', row.id) + '"'
+                + ' data-tooltip="true" title="{{ trans('admin/consumables/general.return_to_stock') }}">'
+                + '<x-icon type="checkin" class="fa-fw" />'
+                + '<span class="sr-only">{{ trans('admin/consumables/general.return_to_stock') }}</span>'
+                + '</button>' : '')
             + '</form>';
     };
 

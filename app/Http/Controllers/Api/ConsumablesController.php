@@ -516,6 +516,7 @@ class ConsumablesController extends Controller
                 ] : null,
                 'available_actions' => [
                     'consume' => $rowCanConsume,
+                    'return' => $rowCanConsume,
                     'bulk_selectable' => [
                         'consume' => $rowCanConsume,
                     ],
@@ -700,8 +701,7 @@ class ConsumablesController extends Controller
             return response()->json(Helper::formatStandardApiResponse('success', null, trans('admin/consumables/message.consumed.already')));
         }
 
-        $assignment->consumed_at = now();
-        if (! $assignment->save()) {
+        if (! $assignment->markConsumed()) {
             return response()->json(Helper::formatStandardApiResponse('error', null, trans('admin/consumables/message.consumed.error')), 422);
         }
 
@@ -739,11 +739,9 @@ class ConsumablesController extends Controller
         $consumable = $assignments->first()->consumable;
         $this->authorize('checkout', $consumable);
 
-        $now = now();
         $consumed = 0;
         foreach ($assignments as $assignment) {
-            $assignment->consumed_at = $now;
-            if ($assignment->save()) {
+            if ($assignment->markConsumed()) {
                 $consumed++;
                 $this->writeConsumeLog($consumable, $assignment);
             }

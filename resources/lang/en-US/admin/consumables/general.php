@@ -13,6 +13,7 @@ return [
     'exclude_deleted' => 'Exclude Deleted Consumables',
     'include_deleted' => 'Include Deleted Consumables',
     'only_deleted' => 'Only Deleted Consumables',
+    'return_to_stock' => 'Return to stock',
     'mark_consumed' => 'Mark as consumed',
     'bulk_consume' => 'Mark selected as consumed',
     'consumed_at' => 'Consumed on',

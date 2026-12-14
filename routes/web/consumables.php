@@ -86,6 +86,16 @@ Route::group(['prefix' => 'consumables', 'middleware' => ['auth']], function () 
     )->where(['consumable' => '[0-9]+', 'assignment' => '[0-9]+'])
         ->name('consumables.consume');
 
+    Route::post('{consumable}/return/{assignment}',
+        [Consumables\ConsumableCheckoutController::class, 'returnToStock']
+    )->where(['consumable' => '[0-9]+', 'assignment' => '[0-9]+'])
+        ->name('consumables.return')
+        ->breadcrumbs(function (Trail $trail, Consumable $consumable) {
+            return $trail->parent('consumables.index')
+                ->push($consumable->name, route('consumables.show', $consumable))
+                ->push(trans('admin/consumables/general.return_to_stock'));
+        });
+
     Route::post('bulkconsume',
         [Consumables\ConsumableCheckoutController::class, 'bulkConsumeShow']
     )->name('consumables.bulkconsume.show')

@@ -13,7 +13,7 @@ return [
     'load_error_http_status' => 'Статус HTTP',
     'load_error_session_expired' => 'Срок действия сеанса истёк. Страница перезагружается.',
     'shift_select' => 'Click on a checkbox and hold <code>shift</code> and click another checkbox in the table to select/de-select a range.',
-    'reset_column_order' => 'Reset column order',
-    'reset_column_order_tooltip' => 'Restore the default column order for this table',
+    'reset_column_order' => 'Сбросить порядок столбцов',
+    'reset_column_order_tooltip' => 'Восстановить исходный порядок столбцов в этой таблице',
 
 ];

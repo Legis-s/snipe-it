@@ -30,7 +30,7 @@ return [
     'auto_increment_assets' => 'Генерировать метки активов авто увеличением',
     'auto_increment_prefix' => 'Префикс ( не обязательно )',
     'auto_incrementing_help' => 'Сначала включите автоинкремент тегов активов, чтобы установить это',
-    'backups' => 'Backups & Restore',
+    'backups' => 'Резервное копирование и восстановление',
     'backups_help' => 'Создавать, загружать и восстанавливать резервные копии ',
     'backups_restoring' => 'Восстановление из резервной копии',
     'backups_clean' => 'Очистить резервную базу данных перед восстановлением',
@@ -452,7 +452,7 @@ return [
     'oauth_client_type_password_grant' => 'Клиент авторизации по паролю',
     'oauth_associated_token_count' => 'Количество токенов',
     'oauth_callback_url' => 'URL обратного вызова авторизации вашего приложения.',
-    'oauth_personal_access_tokens' => 'User API Tokens (Personal Access Tokens)',
+    'oauth_personal_access_tokens' => 'Токены API пользователей (токены персонального доступа)',
     'oauth_personal_access_tokens_none' => 'Токены персонального доступа не найдены.',
     'oauth_client' => 'Клиент',
     'oauth_deleted_user' => 'Удаленный пользователь (ID: :id)',
@@ -665,7 +665,7 @@ return [
         'purge' => 'удалить полностью',
         'security' => 'пароль, пароли, требования, два фактора, два фактора, общие пароли, удаленный вход, выход из системы, аутентификация',
         'notifications' => 'оповещения, email, уведомления, аудит, порог, почтовые оповещения, копия',
-        'oauth' => 'oauth, oath, api, personal access keys, tokens',
+        'oauth' => 'oauth, oath, api, pat, mcp, ключи API, ключи персонального доступа, токены',
     ],
 
 ];

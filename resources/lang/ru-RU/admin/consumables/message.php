@@ -30,6 +30,11 @@ return [
         'unavailable' => 'Недостаточно расходных материалов для выдачи. Запрошено: :requested, доступно: :remaining.',
     ],
 
+    'return_to_stock' => [
+        'success' => 'Одна единица возвращена на склад.',
+        'unavailable' => 'Эту единицу нельзя вернуть на склад.',
+    ],
+
     'consumed' => [
         'success' => 'Distribution marked as consumed.',
         'bulk_success' => ':count distribution was marked as consumed.|:count distributions were marked as consumed.',

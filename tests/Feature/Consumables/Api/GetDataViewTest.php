@@ -49,6 +49,7 @@ class GetDataViewTest extends TestCase
             ->assertOk();
 
         $this->assertTrue($response->json('rows.0.available_actions.consume'));
+        $this->assertTrue($response->json('rows.0.available_actions.return'));
         $this->assertTrue($response->json('rows.0.available_actions.bulk_selectable.consume'));
         $this->assertNull($response->json('rows.0.consumed_at'));
     }
@@ -73,6 +74,7 @@ class GetDataViewTest extends TestCase
         $this->assertSame('consumed', $response->json('rows.0.status'));
         $this->assertNotNull($response->json('rows.0.consumed_at'));
         $this->assertFalse($response->json('rows.0.available_actions.consume'));
+        $this->assertFalse($response->json('rows.0.available_actions.return'));
         $this->assertFalse($response->json('rows.0.available_actions.bulk_selectable.consume'));
     }
 
@@ -138,5 +140,6 @@ class GetDataViewTest extends TestCase
             ->assertOk();
 
         $this->assertFalse($response->json('rows.0.available_actions.consume'));
+        $this->assertFalse($response->json('rows.0.available_actions.return'));
     }
 }
